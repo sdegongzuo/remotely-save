@@ -16,11 +16,11 @@ import type { SyncEchoFilter } from "../../src/dirtyTracker";
 import type { FakeFs, WriteFileConditionOptions } from "../../src/fsAll";
 import type { FakeFsEncrypt } from "../../src/fsEncrypt";
 import {
-  type InternalDBs,
-  type PrevSyncBatchMutation,
   commitPrevSyncBatchByVaultAndProfile,
   getAllPrevSyncRecordsByVaultAndProfile,
+  type InternalDBs,
   insertSyncPlanRecordByVault,
+  type PrevSyncBatchMutation,
 } from "../../src/localdb";
 import {
   DEFAULT_FILE_NAME_FOR_METADATAONREMOTE,
@@ -49,10 +49,10 @@ import {
   upsertFileContentHistoryByVaultAndProfile,
 } from "./localdb";
 import {
-  type TurboSyncOptions,
   assertProtectModifyPercentage,
   isS3LikeRemoteFs,
   seedTurboJournalAfterFullScan,
+  type TurboSyncOptions,
   tryTurboSyncS3,
 } from "./s3TurboSync";
 
@@ -198,7 +198,7 @@ export const checkIsSkipItemOrNotByName = (
     throw Error(`checkIsSkipItemOrNotByName meets undefinded key!`);
   }
 
-  let finalIsIgnored: boolean | undefined = undefined;
+  let finalIsIgnored: boolean | undefined;
 
   let enableAllowMode = false;
   let isExplictlyAllowed = false;
@@ -1669,8 +1669,8 @@ const dispatchOperationToActualV3 = async (
     r.decision === "conflict_modified_then_keep_remote" ||
     r.decision === "folder_existed_remote_then_also_create_local"
   ) {
-    let e1: Entity | undefined = undefined;
-    let c1: ArrayBuffer | undefined = undefined;
+    let e1: Entity | undefined;
+    let c1: ArrayBuffer | undefined;
     if (r.key.endsWith("/")) {
       await fsLocal.mkdir(r.key);
     } else {
@@ -2576,7 +2576,9 @@ export async function syncer(
       await profiler?.save(db, vaultRandomID, settings.serviceType);
 
       step = 8;
-      await notifyFunc?.(triggerSource, step);
+      if (everythingOk) {
+        await notifyFunc?.(triggerSource, step);
+      }
       await ribboonFunc?.(triggerSource, step);
       await statusBarFunc?.(triggerSource, step, everythingOk);
     } catch (finalError) {

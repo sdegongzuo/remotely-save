@@ -1,8 +1,9 @@
 {
   "name": "remotely-save",
-  "version": "0.5.29",
+  "version": "0.5.30",
   "description": "This is yet another sync plugin for Obsidian app.",
   "scripts": {
+    "postinstall": "node scripts/patch-p-queue.mjs",
     "dev2": "node esbuild.config.mjs --watch",
     "build2": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
     "build:s3": "tsc -noEmit -skipLibCheck && cross-env REMOTELY_SAVE_S3_ONLY=1 node esbuild.config.mjs production",

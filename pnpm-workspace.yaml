@@ -1,2 +1,4 @@
 minimumReleaseAgeExclude:
   - webpack@5.114.5
+patchedDependencies:
+  p-queue@10.0.0: patches/p-queue@10.0.0.patch

@@ -1,0 +1,15 @@
+diff --git a/dist/index.js b/dist/index.js
+index 45d6d30dfd2967a21fdaf63923381383b0b99947..83c491574a56a3dc7389fcdd1736d92895bff9a3 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -81,8 +81,8 @@ export default class PQueue extends EventTarget {
+     #timeout;
+     constructor(options) {
+         super();
+-        // Node.js warns when an event has more than 10 listeners, but many waiters, like `.onIdle()` calls, are normal. Not imported from `node:events`, so it still works in browsers.
+-        globalThis.process?.getBuiltinModule?.('node:events')?.setMaxListeners(Infinity, this); // eslint-disable-line n/prefer-global/process
++        // Patched for Obsidian (Electron renderer): this class extends the renderer's
++        // EventTarget, which node:events' setMaxListeners rejects. Skip that call.
+         // Defaults in destructuring also apply to an option that is `undefined`, like `{concurrency: options.concurrency}` without a value.
+         const { carryoverIntervalCount = false, intervalCap = Infinity, interval = 0, concurrency = Infinity, autoStart = true, queueClass = PriorityQueue, strict = false, timeout, } = options ?? {};
+         validateRateLimit(interval, intervalCap, strict);
