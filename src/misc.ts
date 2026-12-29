@@ -1,8 +1,7 @@
-import * as path from "path";
-import type { Vault } from "obsidian";
-
 import emojiRegex from "emoji-regex";
+import type { Vault } from "obsidian";
 import PQueue from "p-queue";
+import * as path from "path";
 import { base32, base64url } from "rfc4648";
 
 declare global {
@@ -89,8 +88,10 @@ export const mkdirpInVault = async (thePath: string, vault: Vault) => {
  */
 export const bufferToArrayBuffer = (
   b: Buffer | Uint8Array | ArrayBufferView
-) => {
-  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+): ArrayBuffer => {
+  const out = new ArrayBuffer(b.byteLength);
+  new Uint8Array(out).set(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));
+  return out;
 };
 
 /**
@@ -563,8 +564,24 @@ export const stringToFragment = (string: string) => {
 export const delay = (ms: number) =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Capture the first error emitted by a PQueue (p-queue v10 EventTarget API),
+ * and stop the queue so queued tasks do not start after a failure.
+ */
+export const trackPQueueError = (queue: PQueue) => {
+  let firstError: unknown;
+  queue.addEventListener("error", (event) => {
+    if (firstError === undefined) {
+      firstError = (event as CustomEvent).detail;
+    }
+    queue.pause();
+    queue.clear();
+  });
+  return () => firstError;
+};
+
 export const createSingleFlight = <T>() => {
-  let inFlight: Promise<T> | undefined = undefined;
+  let inFlight: Promise<T> | undefined;
   return async (fn: () => Promise<T>): Promise<T> => {
     if (inFlight !== undefined) {
       return await inFlight;
@@ -624,7 +641,7 @@ export const walkBreadthFirst = async <T>(
 ): Promise<T[]> => {
   const allResults: T[] = [];
   const queue = new PQueue({ concurrency: Math.max(1, concurrency) });
-  let firstError: unknown = undefined;
+  let firstError: unknown;
 
   const schedule = (item: string, depth: number) => {
     queue

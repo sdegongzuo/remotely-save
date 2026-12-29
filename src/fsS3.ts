@@ -1,12 +1,12 @@
-import * as path from "path";
 // biome-ignore lint/suspicious/noShadowRestrictedNames: <explanation>
 import AggregateError from "aggregate-error";
 import PQueue from "p-queue";
+import * as path from "path";
 import { DEFAULT_CONTENT_TYPE, type Entity, type S3Config } from "./baseTypes";
 import { DEFAULT_S3_CONFIG } from "./defaultConfigs";
 import { FakeFs, type RmBatchResult } from "./fsAll";
 import { lookupContentType } from "./mimeTypes";
-import { getFolderLevels, normalizeEtag } from "./misc";
+import { getFolderLevels, normalizeEtag, trackPQueueError } from "./misc";
 import {
   MULTIPART_THRESHOLD_BYTES,
   NativeS3Client,
@@ -193,16 +193,9 @@ export class FakeFsS3 extends FakeFs {
       concurrency: partsConcurrency,
       autoStart: true,
     });
-    let headError: unknown = undefined;
-    queueHead.on("error", (error) => {
-      if (headError === undefined) {
-        headError = error;
-      }
-      queueHead.pause();
-      queueHead.clear();
-    });
+    const getHeadError = trackPQueueError(queueHead);
 
-    let continuationToken: string | undefined = undefined;
+    let continuationToken: string | undefined;
     let isTruncated = true;
     let pageIndex = 0;
 
@@ -236,6 +229,9 @@ export class FakeFsS3 extends FakeFs {
       if (rsp.status !== 200) {
         throw Error("some thing bad while listing remote!");
       }
+      if (getHeadError() !== undefined) {
+        break;
+      }
       if (!rsp.contents || rsp.contents.length === 0) {
         break;
       }
@@ -258,18 +254,20 @@ export class FakeFsS3 extends FakeFs {
             continue;
           }
 
-          queueHead.add(async () => {
-            const rspHead = await this.s3Client.headObject(content.key);
-            if (rspHead.status !== 200) {
-              throw Error("some thing bad while heading single object!");
-            }
-            const parsedMtime = parseMTimeMetaValue(
-              rspHead.metadata["mtime"] ?? rspHead.metadata["MTime"]
-            );
-            if (parsedMtime > 0) {
-              mtimeRecordsMs[content.key] = parsedMtime;
-            }
-          });
+          queueHead
+            .add(async () => {
+              const rspHead = await this.s3Client.headObject(content.key);
+              if (rspHead.status !== 200) {
+                throw Error("some thing bad while heading single object!");
+              }
+              const parsedMtime = parseMTimeMetaValue(
+                rspHead.metadata["mtime"] ?? rspHead.metadata["MTime"]
+              );
+              if (parsedMtime > 0) {
+                mtimeRecordsMs[content.key] = parsedMtime;
+              }
+            })
+            .catch(() => {});
         }
       }
 
@@ -284,9 +282,10 @@ export class FakeFsS3 extends FakeFs {
           throw Error("isTruncated is true but no continuationToken provided");
         }
       }
-    } while (isTruncated);
+    } while (isTruncated && getHeadError() === undefined);
 
     await queueHead.onIdle();
+    const headError = getHeadError();
     if (headError !== undefined) {
       throw headError;
     }

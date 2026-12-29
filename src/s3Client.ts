@@ -311,7 +311,10 @@ async function sha256Hex(
   if (view.byteLength === 0) {
     return EMPTY_SHA256_HEX;
   }
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", view);
+  const digest = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    view as BufferSource
+  );
   return bytesToHex(new Uint8Array(digest));
 }
 
@@ -321,7 +324,7 @@ async function hmacSha256Raw(
 ): Promise<ArrayBuffer> {
   const cryptoKey = await globalThis.crypto.subtle.importKey(
     "raw",
-    key,
+    key as BufferSource,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"]

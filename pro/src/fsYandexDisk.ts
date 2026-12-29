@@ -2,7 +2,11 @@ import { nanoid } from "nanoid";
 import PQueue from "p-queue";
 import type { Entity } from "../../src/baseTypes";
 import { FakeFs } from "../../src/fsAll";
-import { createSingleFlight, unixTimeToStr } from "../../src/misc";
+import {
+  createSingleFlight,
+  trackPQueueError,
+  unixTimeToStr,
+} from "../../src/misc";
 import {
   COMMAND_CALLBACK_YANDEXDISK,
   YANDEXDISK_CLIENT_ID,
@@ -323,11 +327,7 @@ export class FakeFsYandexDisk extends FakeFs {
       concurrency: 5, // TODO: make it configurable?
       autoStart: true,
     });
-    queue.on("error", (error) => {
-      queue.pause();
-      queue.clear();
-      throw error;
-    });
+    const getQueueError = trackPQueueError(queue);
 
     const entities: Entity[] = [];
 
@@ -335,17 +335,23 @@ export class FakeFsYandexDisk extends FakeFs {
     while (parents.length !== 0) {
       const children: typeof parents = [];
       for (const p of parents) {
-        queue.add(async () => {
-          const entitiesOfALevel = await this._walkFolder(p);
-          for (const entity of entitiesOfALevel) {
-            entities.push(entity);
-            if (entity.keyRaw.endsWith("/")) {
-              children.push(entity.keyRaw);
+        queue
+          .add(async () => {
+            const entitiesOfALevel = await this._walkFolder(p);
+            for (const entity of entitiesOfALevel) {
+              entities.push(entity);
+              if (entity.keyRaw.endsWith("/")) {
+                children.push(entity.keyRaw);
+              }
             }
-          }
-        });
+          })
+          .catch(() => {});
       }
       await queue.onIdle();
+      const queueError = getQueueError();
+      if (queueError !== undefined) {
+        throw queueError;
+      }
       parents = children;
     }
 

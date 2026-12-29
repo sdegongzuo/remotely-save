@@ -1,32 +1,32 @@
+import { BoxDeveloperTokenAuth } from "box-typescript-sdk-gen/lib/box/developerTokenAuth.generated";
 import {
   BoxOAuth,
   OAuthConfig,
 } from "box-typescript-sdk-gen/lib/box/oauth.generated";
-import { DEFAULT_CONTENT_TYPE, type Entity } from "../../src/baseTypes";
-import { FakeFs } from "../../src/fsAll";
-import { lookupContentType } from "../../src/mimeTypes";
-import {
-  BOX_CLIENT_ID,
-  BOX_CLIENT_SECRET,
-  type BoxConfig,
-  COMMAND_CALLBACK_BOX,
-} from "./baseTypesPro";
-
-import { BoxDeveloperTokenAuth } from "box-typescript-sdk-gen/lib/box/developerTokenAuth.generated";
 import { BoxClient } from "box-typescript-sdk-gen/lib/client.generated";
 import type { FileFull } from "box-typescript-sdk-gen/lib/schemas/fileFull.generated";
 import type { FileFullOrFolderMiniOrWebLink } from "box-typescript-sdk-gen/lib/schemas/fileFullOrFolderMiniOrWebLink.generated";
 import type { FolderFull } from "box-typescript-sdk-gen/lib/schemas/folderFull.generated";
 import type { Items } from "box-typescript-sdk-gen/lib/schemas/items.generated";
 import PQueue from "p-queue";
+import { DEFAULT_CONTENT_TYPE, type Entity } from "../../src/baseTypes";
+import { FakeFs } from "../../src/fsAll";
+import { lookupContentType } from "../../src/mimeTypes";
 import {
   createSingleFlight,
   delay,
   getFolderLevels,
   getSha1,
   splitFileSizeToChunkRanges,
+  trackPQueueError,
   unixTimeToStr,
 } from "../../src/misc";
+import {
+  BOX_CLIENT_ID,
+  BOX_CLIENT_SECRET,
+  type BoxConfig,
+  COMMAND_CALLBACK_BOX,
+} from "./baseTypesPro";
 
 export { DEFAULT_BOX_CONFIG } from "../../src/defaultConfigs";
 
@@ -319,7 +319,7 @@ export class FakeFsBox extends FakeFs {
       const client = new BoxClient({ auth });
 
       // find
-      let itemsInRoot: Items | undefined = undefined;
+      let itemsInRoot: Items | undefined;
 
       let offset = 0;
       const limitPerPage = 1000; // max 1000
@@ -348,14 +348,11 @@ export class FakeFsBox extends FakeFs {
         // console.debug(`this.remoteBaseDir=${this.remoteBaseDir}`);
         // console.debug(`itemsInRoot:`);
         // console.debug(itemsInRoot);
-        if (
-          (itemsInRoot.entries?.filter((x) => x.name === this.remoteBaseDir)
-            .length ?? 0) > 0
-        ) {
-          // we find it!
-          const f = itemsInRoot.entries?.filter(
-            (x) => x.name === this.remoteBaseDir
-          )[0]!;
+        // we find it!
+        const f = itemsInRoot.entries?.find(
+          (x) => x.name === this.remoteBaseDir
+        );
+        if (f !== undefined) {
           this.baseDirID = f.id;
           this.vaultFolderExists = true;
           break;
@@ -421,11 +418,7 @@ export class FakeFsBox extends FakeFs {
       concurrency: 5, // TODO: make it configurable?
       autoStart: true,
     });
-    queue.on("error", (error) => {
-      queue.pause();
-      queue.clear();
-      throw error;
-    });
+    const getQueueError = trackPQueueError(queue);
 
     let parents = [
       {
@@ -438,28 +431,34 @@ export class FakeFsBox extends FakeFs {
       // console.debug('enter while loop 1 of parents array');
       const children: typeof parents = [];
       for (const { id, folderPath } of parents) {
-        queue.add(async () => {
-          const filesUnderFolder = await this._walkFolder(id, folderPath);
-          for (const f of filesUnderFolder) {
-            allFiles.push(f);
-            if (f.isFolder) {
-              // keyRaw itself already has a tailing slash, no more slash here
-              // keyRaw itself also already has full path
-              const child = {
-                id: f.id,
-                folderPath: f.keyRaw,
-              };
-              // console.debug(
-              //   `looping result of _walkFolder(${id},${folderPath}), adding child=${JSON.stringify(
-              //     child
-              //   )}`
-              // );
-              children.push(child);
+        queue
+          .add(async () => {
+            const filesUnderFolder = await this._walkFolder(id, folderPath);
+            for (const f of filesUnderFolder) {
+              allFiles.push(f);
+              if (f.isFolder) {
+                // keyRaw itself already has a tailing slash, no more slash here
+                // keyRaw itself also already has full path
+                const child = {
+                  id: f.id,
+                  folderPath: f.keyRaw,
+                };
+                // console.debug(
+                //   `looping result of _walkFolder(${id},${folderPath}), adding child=${JSON.stringify(
+                //     child
+                //   )}`
+                // );
+                children.push(child);
+              }
             }
-          }
-        });
+          })
+          .catch(() => {});
       }
       await queue.onIdle();
+      const queueError = getQueueError();
+      if (queueError !== undefined) {
+        throw queueError;
+      }
       parents = children;
     }
 
@@ -487,7 +486,7 @@ export class FakeFsBox extends FakeFs {
       throw Error(`something goes wrong walking folder`);
     }
 
-    let items: Items | undefined = undefined;
+    let items: Items | undefined;
 
     let offset = 0;
     const limitPerPage = 1000; // max 1000
@@ -585,8 +584,8 @@ export class FakeFsBox extends FakeFs {
     // xxx/ => ["xxx"]
     // xxx/yyy/zzz/ => ["xxx", "xxx/yyy", "xxx/yyy/zzz"]
     const folderLevels = getFolderLevels(key);
-    let parentFolderPath: string | undefined = undefined;
-    let parentID: string | undefined = undefined;
+    let parentFolderPath: string | undefined;
+    let parentID: string | undefined;
     if (folderLevels.length === 0) {
       throw Error(`cannot getFolderLevels of ${key}`);
     } else if (folderLevels.length === 1) {
@@ -638,8 +637,8 @@ export class FakeFsBox extends FakeFs {
 
     const contentType = lookupContentType(key, DEFAULT_CONTENT_TYPE);
 
-    let parentID: string | undefined = undefined;
-    let parentFolderPath: string | undefined = undefined;
+    let parentID: string | undefined;
+    let parentFolderPath: string | undefined;
 
     // "xxx" => []
     // "xxx/yyy/zzz.md" => ["xxx", "xxx/yyy"]

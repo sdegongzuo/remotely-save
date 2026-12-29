@@ -2,7 +2,7 @@ import { nanoid } from "nanoid";
 import type { CipherMethodType, Entity } from "./baseTypes";
 import type { DirtyTrackerSnapshot, RenameHint } from "./dirtyTracker";
 import type { InternalDBs } from "./localdb";
-import { RS_META_FOLDER, normalizeEtag } from "./misc";
+import { bufferToArrayBuffer, normalizeEtag, RS_META_FOLDER } from "./misc";
 import type { NativeS3Client, S3ObjectEntry } from "./s3Client";
 
 export const MAX_JOURNAL_ENTRIES = 150;
@@ -167,10 +167,7 @@ export async function encodeJournalPayload(
 ): Promise<ArrayBuffer> {
   const jsonBytes = textEncoder.encode(JSON.stringify(journal));
   const gzBytes = await gzipBytes(jsonBytes);
-  const gzBuf = gzBytes.buffer.slice(
-    gzBytes.byteOffset,
-    gzBytes.byteOffset + gzBytes.byteLength
-  );
+  const gzBuf = bufferToArrayBuffer(gzBytes);
   if (codec.isEncrypted) {
     return await codec.encrypt(gzBuf);
   }

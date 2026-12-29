@@ -6,28 +6,28 @@ import { CipherRclone } from "../src/encryptRClone";
 import { FakeFsS3 } from "../src/fsS3";
 import { I18n } from "../src/i18n";
 import {
-  type InternalDBs,
   clearSyncTimeCache,
   createLazyInternalDBs,
   getLastSuccessSyncTimeByVault,
+  type InternalDBs,
   upsertLastSuccessSyncTimeByVault,
 } from "../src/localdb";
 import { lookupContentType } from "../src/mimeTypes";
 import { compileUnicodeRegex, normalizeEtag } from "../src/misc";
 import {
-  MULTIPART_THRESHOLD_BYTES,
-  NativeS3Client,
-  S3HttpError,
-  type S3TransportRequest,
-  type S3TransportResponse,
   buildCanonicalQueryString,
   buildS3Target,
   detectS3ProviderPreset,
   encodeS3UriPath,
   encodeSigV4Component,
+  MULTIPART_THRESHOLD_BYTES,
   md5Base64,
+  NativeS3Client,
   parseDeleteObjectsXml,
   parseListObjectsV2Xml,
+  S3HttpError,
+  type S3TransportRequest,
+  type S3TransportResponse,
 } from "../src/s3Client";
 
 const textEncoder = new TextEncoder();
@@ -455,6 +455,75 @@ describe("Phase 2 S3 Performance & Reliability (S6/S7/S8/S9/S10)", () => {
     const changed = full.find((e) => e.key === "changed.md")!;
     assert.strictEqual(unchanged.mtimeCli, 1700001234000);
     assert.strictEqual(changed.mtimeCli, 1735430455000);
+  });
+
+  it("S7b: walk rejects when HeadObject fails instead of deadlocking on a paused queue", async () => {
+    let listCalls = 0;
+    const transport = async (
+      req: S3TransportRequest
+    ): Promise<S3TransportResponse> => {
+      if (req.method === "GET" && req.url.includes("list-type=2")) {
+        listCalls += 1;
+        const token = new URL(req.url).searchParams.get("continuation-token");
+        if (token === "page-2") {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return xmlResponse(`
+            <ListBucketResult>
+              <IsTruncated>false</IsTruncated>
+              <Contents>
+                <Key>page2.md</Key>
+                <LastModified>2026-12-29T00:02:00.000Z</LastModified>
+                <ETag>"etag-page2"</ETag>
+                <Size>10</Size>
+              </Contents>
+            </ListBucketResult>
+          `);
+        }
+        return xmlResponse(`
+          <ListBucketResult>
+            <IsTruncated>true</IsTruncated>
+            <NextContinuationToken>page-2</NextContinuationToken>
+            <Contents>
+              <Key>page1.md</Key>
+              <LastModified>2026-12-29T00:01:00.000Z</LastModified>
+              <ETag>"etag-page1"</ETag>
+              <Size>10</Size>
+            </Contents>
+          </ListBucketResult>
+        `);
+      }
+      if (req.method === "HEAD") {
+        return {
+          status: 500,
+          headers: {
+            date: "Tue, 29 Dec 2026 01:00:00 GMT",
+            "content-length": "0",
+          },
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const fs = new FakeFsS3(makeS3Config({ useAccurateMTime: true }), {
+      transport,
+      maxRetries: 0,
+    });
+
+    const outcome = await Promise.race([
+      fs.walk().then(
+        () => "resolved",
+        (error) => error
+      ),
+      new Promise<"timeout">((resolve) =>
+        setTimeout(() => resolve("timeout"), 1500)
+      ),
+    ]);
+
+    assert.notStrictEqual(outcome, "resolved");
+    assert.notStrictEqual(outcome, "timeout");
+    assert.ok(outcome instanceof Error);
+    assert.ok(listCalls >= 1);
   });
 
   it("S8: rmBatch batches 1,500 keys into 2 POST ?delete requests and reports partial errors", async () => {

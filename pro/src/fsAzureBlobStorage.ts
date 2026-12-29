@@ -1,4 +1,3 @@
-import * as path from "path";
 import {
   AnonymousCredential,
   BaseRequestPolicy,
@@ -9,9 +8,14 @@ import {
   ContainerClient,
   newPipeline,
 } from "@azure/storage-blob";
+import * as path from "path";
 import type { Entity } from "../../src/baseTypes";
 import { FakeFs } from "../../src/fsAll";
-import { arrayBufferToHex, getFolderLevels } from "../../src/misc";
+import {
+  arrayBufferToHex,
+  bufferToArrayBuffer,
+  getFolderLevels,
+} from "../../src/misc";
 import type { AzureBlobStorageConfig } from "./baseTypesPro";
 
 export const simpleTransRemotePrefix = (x: string) => {
@@ -69,9 +73,9 @@ const fromBlobPropsToEntity = (
     } catch {}
   }
 
-  let hash: undefined | string = undefined;
+  let hash: undefined | string;
   if (props.contentMD5 !== undefined) {
-    hash = arrayBufferToHex(props.contentMD5.buffer);
+    hash = arrayBufferToHex(bufferToArrayBuffer(props.contentMD5));
   }
 
   const entity: Entity = {

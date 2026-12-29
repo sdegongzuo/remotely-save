@@ -10,8 +10,7 @@ import {
   KOOFR_CLIENT_SECRET,
   type KoofrConfig,
 } from "./baseTypesPro";
-import type { paths } from "./koofrApi";
-import type { components } from "./koofrApi";
+import type { components, paths } from "./koofrApi";
 
 type FilesListRecursiveItem = components["schemas"]["FilesListRecursiveItem"];
 type FilesFile = components["schemas"]["FilesFile"];
@@ -389,6 +388,9 @@ export class FakeFsKoofr extends FakeFs {
     if (error !== undefined) {
       throw Error(JSON.stringify(error));
     }
+    if (data === undefined) {
+      throw Error("empty response from koofr listrecursive");
+    }
     const items = JSON.parse(
       `[${data.trim().split("\n").join(",")}]`
     ) as FilesListRecursiveItem[];
@@ -411,6 +413,9 @@ export class FakeFsKoofr extends FakeFs {
     if (error !== undefined) {
       throw Error(JSON.stringify(error));
     }
+    if (data === undefined) {
+      throw Error("empty response from koofr list");
+    }
     const entities = data.files.map((x) => fromFileToEntity(x, ""));
     // console.debug(entities);
     return entities;
@@ -429,6 +434,9 @@ export class FakeFsKoofr extends FakeFs {
     );
     if (error !== undefined) {
       throw Error(JSON.stringify(error));
+    }
+    if (data === undefined) {
+      throw Error("empty response from koofr info");
     }
     const entity = fromFileToEntity(
       data,
@@ -498,6 +506,9 @@ export class FakeFsKoofr extends FakeFs {
     if (error !== undefined) {
       throw Error(JSON.stringify(error));
     }
+    if (data === undefined) {
+      throw Error("empty response from koofr put");
+    }
     const entity = fromFileToEntity(
       data,
       getKoofrPath(getParentFolder(key), this.remoteBaseDir)
@@ -520,6 +531,9 @@ export class FakeFsKoofr extends FakeFs {
     );
     if (error !== undefined) {
       throw Error(JSON.stringify(error));
+    }
+    if (data === undefined) {
+      throw Error("empty response from koofr get");
     }
     return data;
   }

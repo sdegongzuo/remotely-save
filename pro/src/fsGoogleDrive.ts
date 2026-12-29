@@ -11,6 +11,7 @@ import {
   createSingleFlight,
   getFolderLevels,
   splitFileSizeToChunkRanges,
+  trackPQueueError,
   unixTimeToStr,
 } from "../../src/misc";
 import {
@@ -283,11 +284,7 @@ export class FakeFsGoogleDrive extends FakeFs {
       concurrency: 5, // TODO: make it configurable?
       autoStart: true,
     });
-    queue.on("error", (error) => {
-      queue.pause();
-      queue.clear();
-      throw error;
-    });
+    const getQueueError = trackPQueueError(queue);
 
     let parents = [
       {
@@ -298,28 +295,34 @@ export class FakeFsGoogleDrive extends FakeFs {
     while (parents.length !== 0) {
       const children: typeof parents = [];
       for (const { id, folderPath } of parents) {
-        queue.add(async () => {
-          const filesUnderFolder = await this._walkFolder(id, folderPath);
-          for (const f of filesUnderFolder) {
-            allFiles.push(f);
-            if (f.isFolder) {
-              // keyRaw itself already has a tailing slash, no more slash here
-              // keyRaw itself also already has full path
-              const child = {
-                id: f.id,
-                folderPath: f.keyRaw,
-              };
-              // console.debug(
-              //   `looping result of _walkFolder(${id},${folderPath}), adding child=${JSON.stringify(
-              //     child
-              //   )}`
-              // );
-              children.push(child);
+        queue
+          .add(async () => {
+            const filesUnderFolder = await this._walkFolder(id, folderPath);
+            for (const f of filesUnderFolder) {
+              allFiles.push(f);
+              if (f.isFolder) {
+                // keyRaw itself already has a tailing slash, no more slash here
+                // keyRaw itself also already has full path
+                const child = {
+                  id: f.id,
+                  folderPath: f.keyRaw,
+                };
+                // console.debug(
+                //   `looping result of _walkFolder(${id},${folderPath}), adding child=${JSON.stringify(
+                //     child
+                //   )}`
+                // );
+                children.push(child);
+              }
             }
-          }
-        });
+          })
+          .catch(() => {});
       }
       await queue.onIdle();
+      const queueError = getQueueError();
+      if (queueError !== undefined) {
+        throw queueError;
+      }
       parents = children;
     }
 
@@ -334,7 +337,7 @@ export class FakeFsGoogleDrive extends FakeFs {
     //   `input of single level: parentID=${parentID}, parentFolderPath=${parentFolderPath}`
     // );
     const filesOneLevel: GDEntity[] = [];
-    let nextPageToken: string | undefined = undefined;
+    let nextPageToken: string | undefined;
     if (parentID === undefined || parentID === "" || parentID === "root") {
       // we should never start from root
       // because we encapsulate the vault inside a folder
@@ -434,8 +437,8 @@ export class FakeFsGoogleDrive extends FakeFs {
     // xxx/ => ["xxx"]
     // xxx/yyy/zzz/ => ["xxx", "xxx/yyy", "xxx/yyy/zzz"]
     const folderLevels = getFolderLevels(key);
-    let parentFolderPath: string | undefined = undefined;
-    let parentID: string | undefined = undefined;
+    let parentFolderPath: string | undefined;
+    let parentID: string | undefined;
     if (folderLevels.length === 0) {
       throw Error(`cannot getFolderLevels of ${key}`);
     } else if (folderLevels.length === 1) {
@@ -500,8 +503,8 @@ export class FakeFsGoogleDrive extends FakeFs {
 
     const contentType = lookupContentType(key, DEFAULT_CONTENT_TYPE);
 
-    let parentID: string | undefined = undefined;
-    let parentFolderPath: string | undefined = undefined;
+    let parentID: string | undefined;
+    let parentFolderPath: string | undefined;
 
     // "xxx" => []
     // "xxx/yyy/zzz.md" => ["xxx", "xxx/yyy"]
@@ -608,7 +611,7 @@ export class FakeFsGoogleDrive extends FakeFs {
         sizePerChunk
       );
 
-      let entity: GDEntity | undefined = undefined;
+      let entity: GDEntity | undefined;
 
       // TODO: deal with "Resume an interrupted upload"
       // currently (202405) only assume everything goes well...
