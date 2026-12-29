@@ -33,6 +33,10 @@ export const DEFAULT_S3_CONFIG: S3Config = {
   useAccurateMTime: false, // it causes money, disable by default
   reverseProxyNoSignUrl: "",
   generateFolderObject: false, // new version, by default not generate folders
+  enableConditionalPut: false,
+  enableUnsignedPayload: true,
+  syncEngineMode: "turbo",
+  seamlessBackgroundSync: true,
 };
 
 export const DEFAULT_DROPBOX_CONFIG: DropboxConfig = {

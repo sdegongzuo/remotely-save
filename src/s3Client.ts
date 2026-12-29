@@ -1372,6 +1372,17 @@ export class NativeS3Client {
 
       const respXml =
         completeRsp.text ?? textDecoder.decode(completeRsp.arrayBuffer);
+      // S3 may return HTTP 200 with an XML <Error> body when multipart assembly fails.
+      const completeErr = parseS3ErrorXml(respXml);
+      if (completeErr.code) {
+        throw new S3HttpError(
+          `S3 CompleteMultipartUpload failed (${completeErr.code}): ${completeErr.message || respXml.slice(0, 200)}`,
+          500,
+          completeRsp.headers,
+          completeErr.code,
+          respXml
+        );
+      }
       const parsed = parseCompleteMultipartUploadXml(respXml);
       const dateMs = completeRsp.headers["date"]
         ? Date.parse(completeRsp.headers["date"])

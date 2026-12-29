@@ -33,6 +33,7 @@ import {
   getParentFolder,
   isHiddenPath,
   isSpecialFolderNameToSkip,
+  normalizeEtag,
   roughSizeOfObject,
   unixTimeToStr,
 } from "../../src/misc";
@@ -166,16 +167,6 @@ const compileRegexPatterns = (patterns: (string | RegExp)[] | undefined) => {
   return compiled;
 };
 
-const normalizeSyncEtag = (etag: string | undefined): string => {
-  if (!etag) {
-    return "";
-  }
-  return etag
-    .trim()
-    .replace(/^W\//i, "")
-    .replace(/^"+|"+$/g, "");
-};
-
 /**
  * S9: ETag-aware remote-vs-prevSync equality check.
  * When both prevSync and remote carry non-empty ETags (e.g. S3), an ETag
@@ -188,8 +179,8 @@ export const isRemoteEntityEqualPrevSync = (
   if (prevSync === undefined || remote === undefined) {
     return false;
   }
-  const prevEtag = normalizeSyncEtag(prevSync.etag);
-  const remoteEtag = normalizeSyncEtag(remote.etag);
+  const prevEtag = normalizeEtag(prevSync.etag);
+  const remoteEtag = normalizeEtag(remote.etag);
   if (prevEtag !== "" && remoteEtag !== "" && prevEtag !== remoteEtag) {
     return false;
   }
@@ -840,9 +831,9 @@ const getSyncPlanInplace = async (
       } else if (local !== undefined && remote !== undefined) {
         const remoteEtagChangedFromPrev =
           prevSync !== undefined &&
-          normalizeSyncEtag(prevSync.etag) !== "" &&
-          normalizeSyncEtag(remote.etag) !== "" &&
-          normalizeSyncEtag(prevSync.etag) !== normalizeSyncEtag(remote.etag);
+          normalizeEtag(prevSync.etag) !== "" &&
+          normalizeEtag(remote.etag) !== "" &&
+          normalizeEtag(prevSync.etag) !== normalizeEtag(remote.etag);
 
         if (
           !remoteEtagChangedFromPrev &&
@@ -1518,8 +1509,25 @@ const dispatchOperationToActualV3 = async (
     // so that next time we can determine the change delta
 
     if (r.prevSync !== undefined) {
-      // if we have prevSync,
-      // we don't need to update prevSync, because the record is already there!
+      // Backfill missing etag once for upgraded vaults (e.g. encrypted vaults upgraded
+      // from versions that did not persist etag) so S7 incremental HeadObject and S9
+      // ETag change detection apply to unchanged files too.
+      if (
+        r.decision === "equal" &&
+        (r.prevSync.etag === undefined || r.prevSync.etag === "") &&
+        r.remote?.etag !== undefined &&
+        r.remote.etag !== ""
+      ) {
+        await upsertPrevSyncRecordByVaultAndProfile(
+          db,
+          vaultRandomID,
+          profileID,
+          {
+            ...r.prevSync,
+            etag: r.remote.etag,
+          }
+        );
+      }
 
       // but we might need to update content, because it's a new feature
       if (conflictAction === "smart_conflict") {

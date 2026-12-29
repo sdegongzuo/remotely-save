@@ -28,14 +28,7 @@ import {
   unixTimeToStr,
 } from "../../src/misc";
 
-export const DEFAULT_BOX_CONFIG: BoxConfig = {
-  accessToken: "",
-  refreshToken: "",
-  accessTokenExpiresInMs: 0,
-  accessTokenExpiresAtTimeMs: 0,
-  credentialsShouldBeDeletedAtTimeMs: 0, // 60 days https://developer.box.com/guides/authentication/tokens/refresh/
-  kind: "box",
-};
+export { DEFAULT_BOX_CONFIG } from "../../src/defaultConfigs";
 
 export const generateAuthUrl = () => {
   const config = new OAuthConfig({

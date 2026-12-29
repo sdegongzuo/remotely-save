@@ -19,17 +19,7 @@ import {
 } from "./misc";
 
 export { Dropbox } from "dropbox";
-
-export const DEFAULT_DROPBOX_CONFIG: DropboxConfig = {
-  accessToken: "",
-  clientID: DROPBOX_APP_KEY ?? "",
-  refreshToken: "",
-  accessTokenExpiresInSeconds: 0,
-  accessTokenExpiresAtTime: 0,
-  accountID: "",
-  username: "",
-  credentialsShouldBeDeletedAtTime: 0,
-};
+export { DEFAULT_DROPBOX_CONFIG } from "./defaultConfigs";
 
 const getDropboxPath = (fileOrFolderPath: string, remoteBaseDir: string) => {
   let key = fileOrFolderPath;

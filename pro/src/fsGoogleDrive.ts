@@ -19,15 +19,7 @@ import {
   type GoogleDriveConfig,
 } from "./baseTypesPro";
 
-export const DEFAULT_GOOGLEDRIVE_CONFIG: GoogleDriveConfig = {
-  accessToken: "",
-  refreshToken: "",
-  accessTokenExpiresInMs: 0,
-  accessTokenExpiresAtTimeMs: 0,
-  credentialsShouldBeDeletedAtTimeMs: 0,
-  scope: "https://www.googleapis.com/auth/drive.file",
-  kind: "googledrive",
-};
+export { DEFAULT_GOOGLEDRIVE_CONFIG } from "../../src/defaultConfigs";
 
 const FOLDER_MIME_TYPE = "application/vnd.google-apps.folder";
 

@@ -3,7 +3,6 @@ import * as openssl from "./encryptOpenSSL";
 import * as rclone from "./encryptRClone";
 import { isSpecialFolderNameToSkip, isVaildText } from "./misc";
 
-import cloneDeep from "lodash/cloneDeep";
 import PQueue from "p-queue";
 import {
   FakeFs,
@@ -68,11 +67,15 @@ export interface PasswordCheckType {
 /**
  * Useful if isPasswordEmpty()
  */
-function copyEntityAndCopyKeyEncSizeEnc(entity: Entity) {
-  const res = cloneDeep(entity);
-  res["keyEnc"] = res["keyRaw"];
-  res["sizeEnc"] = res["sizeRaw"];
+function copyEntityAndCopyKeyEncSizeEnc(entity: Entity): Entity {
+  const res: Entity = { ...entity };
+  res.keyEnc = res.keyRaw;
+  res.sizeEnc = res.sizeRaw;
   return res;
+}
+
+export interface FakeFsEncryptOptions {
+  useWarmCipherCache?: boolean;
 }
 
 export class FakeFsEncrypt extends FakeFs {
@@ -80,16 +83,25 @@ export class FakeFsEncrypt extends FakeFs {
   readonly password: string;
   readonly method: CipherMethodType;
   cipherRClone?: rclone.CipherRclone;
+  readonly useWarmCipherCache: boolean;
   cacheMapOrigToEnc: Record<string, string>;
+  cacheMapEncToOrig: Map<string, string>;
   hasCacheMap: boolean;
   kind: string;
 
-  constructor(innerFs: FakeFs, password: string, method: CipherMethodType) {
+  constructor(
+    innerFs: FakeFs,
+    password: string,
+    method: CipherMethodType,
+    options?: FakeFsEncryptOptions
+  ) {
     super();
     this.innerFs = innerFs;
     this.password = password ?? "";
     this.method = method;
+    this.useWarmCipherCache = options?.useWarmCipherCache ?? false;
     this.cacheMapOrigToEnc = {};
+    this.cacheMapEncToOrig = new Map<string, string>();
     this.hasCacheMap = false;
 
     this.kind = `encrypt(${this.innerFs.kind},${
@@ -98,7 +110,9 @@ export class FakeFsEncrypt extends FakeFs {
 
     if (this.password !== "" && method === "rclone-base64") {
       // no need to init if no password or not rclone
-      this.cipherRClone = new rclone.CipherRclone(password, 5);
+      this.cipherRClone = this.useWarmCipherCache
+        ? rclone.acquireWarmCipherRclone(password, 5)
+        : new rclone.CipherRclone(password, 5);
     }
   }
 
@@ -117,7 +131,9 @@ export class FakeFsEncrypt extends FakeFs {
   }
 
   async isPasswordOk(): Promise<PasswordCheckType> {
-    const innerWalkResult = await this.walkPartial();
+    // P0: Call innerFs.walkPartial() directly to avoid decrypting the entire
+    // first page (up to 1,000 filenames) twice.
+    const innerWalkResult = await this.innerFs.walkPartial();
 
     if (innerWalkResult === undefined || innerWalkResult.length === 0) {
       // remote empty
@@ -126,7 +142,17 @@ export class FakeFsEncrypt extends FakeFs {
         reason: "empty_remote",
       };
     }
-    const santyCheckKey = innerWalkResult[0].keyRaw;
+
+    const sampleEntity = innerWalkResult.find(
+      (e) => !isSpecialFolderNameToSkip(e.keyRaw, [])
+    );
+    if (sampleEntity === undefined) {
+      return {
+        ok: true,
+        reason: "empty_remote",
+      };
+    }
+    const santyCheckKey = sampleEntity.keyRaw;
 
     if (this.isPasswordEmpty()) {
       // TODO: no way to distinguish remote rclone encrypted
@@ -190,6 +216,9 @@ export class FakeFsEncrypt extends FakeFs {
 
     if (this.isPasswordEmpty()) {
       for (const innerEntity of innerWalkResult) {
+        if (isSpecialFolderNameToSkip(innerEntity.keyRaw, [])) {
+          continue;
+        }
         res.push(copyEntityAndCopyKeyEncSizeEnc(innerEntity));
         this.cacheMapOrigToEnc[innerEntity.key!] = innerEntity.key!;
       }
@@ -204,9 +233,32 @@ export class FakeFsEncrypt extends FakeFs {
         validEntities.push(innerEntity);
       }
 
-      const decryptedKeys = await this._decryptNames(
-        validEntities.map((e) => e.keyRaw)
-      );
+      // P1: O(1) lookup via prevSync bidirectional ciphertext name cache;
+      // only decrypt new or renamed remote keys.
+      const decryptedKeys: string[] = new Array(validEntities.length);
+      const unknownIndices: number[] = [];
+      const unknownKeyRaws: string[] = [];
+
+      for (let i = 0; i < validEntities.length; ++i) {
+        const keyRaw = validEntities[i].keyRaw;
+        const cachedOrig = this.cacheMapEncToOrig.get(keyRaw);
+        if (cachedOrig !== undefined && cachedOrig !== "") {
+          decryptedKeys[i] = cachedOrig;
+        } else {
+          unknownIndices.push(i);
+          unknownKeyRaws.push(keyRaw);
+        }
+      }
+
+      if (unknownKeyRaws.length > 0) {
+        const newlyDecrypted = await this._decryptNames(unknownKeyRaws);
+        for (let j = 0; j < unknownIndices.length; ++j) {
+          const idx = unknownIndices[j];
+          const decKey = newlyDecrypted[j];
+          decryptedKeys[idx] = decKey;
+          this.cacheMapEncToOrig.set(unknownKeyRaws[j], decKey);
+        }
+      }
 
       for (let i = 0; i < validEntities.length; ++i) {
         const innerEntity = validEntities[i];
@@ -342,7 +394,10 @@ export class FakeFsEncrypt extends FakeFs {
       );
       return copyEntityAndCopyKeyEncSizeEnc(innerEntity);
     } else {
-      const contentEnc = await this._encryptContent(content);
+      const contentEnc = await this._encryptContent(
+        content,
+        options?.transferContent ?? false
+      );
       const innerEntity = await this.innerFs.writeFile(
         keyEnc,
         contentEnc,
@@ -475,7 +530,76 @@ export class FakeFsEncrypt extends FakeFs {
     };
   }
 
+  supportsCopyObject(): boolean {
+    return typeof this.innerFs.copyObject === "function";
+  }
+
+  async copyObject(
+    srcKey: string,
+    dstKey: string,
+    mtime?: number,
+    ctime?: number
+  ): Promise<Entity> {
+    if (!this.hasCacheMap) {
+      throw new Error("You have to build the cacheMap firstly for copyObject");
+    }
+    if (!this.innerFs.copyObject) {
+      throw new Error(`copyObject not supported by ${this.innerFs.kind}`);
+    }
+    const srcKeyEnc = this.cacheMapOrigToEnc[srcKey];
+    if (srcKeyEnc === undefined) {
+      throw new Error(`no encrypted key ${srcKey} before! cannot copyObject`);
+    }
+    let dstKeyEnc = this.cacheMapOrigToEnc[dstKey];
+    if (dstKeyEnc === undefined) {
+      dstKeyEnc = this.isPasswordEmpty()
+        ? dstKey
+        : await this._encryptName(dstKey);
+      this.cacheMapOrigToEnc[dstKey] = dstKeyEnc;
+      this.cacheMapEncToOrig.set(dstKeyEnc, dstKey);
+    }
+
+    const innerEntity = await this.innerFs.copyObject(
+      srcKeyEnc,
+      dstKeyEnc,
+      mtime,
+      ctime
+    );
+    if (this.isPasswordEmpty()) {
+      return copyEntityAndCopyKeyEncSizeEnc(innerEntity);
+    }
+    return {
+      key: dstKey,
+      keyRaw: innerEntity.keyRaw,
+      keyEnc: innerEntity.keyRaw,
+      mtimeCli: innerEntity.mtimeCli,
+      mtimeSvr: innerEntity.mtimeSvr,
+      size: undefined,
+      sizeEnc: innerEntity.sizeRaw,
+      sizeRaw: innerEntity.sizeRaw,
+      hash: undefined,
+      etag: innerEntity.etag,
+      synthesizedFolder: innerEntity.synthesizedFolder,
+    };
+  }
+
   setPrevSyncHint(prevEntities: Entity[]): void {
+    // P1: Populate bidirectional ciphertext name cache from prevSync so unchanged
+    // objects require zero PBKDF2 / RClone worker decryption on walk().
+    if (!this.isPasswordEmpty()) {
+      for (const e of prevEntities) {
+        if (
+          e.key !== undefined &&
+          e.key !== "" &&
+          e.keyRaw !== undefined &&
+          e.keyRaw !== "" &&
+          e.keyRaw !== e.key
+        ) {
+          this.cacheMapEncToOrig.set(e.keyRaw, e.key);
+          this.cacheMapOrigToEnc[e.key] = e.keyRaw;
+        }
+      }
+    }
     this.innerFs.setPrevSyncHint?.(prevEntities);
   }
 
@@ -485,7 +609,11 @@ export class FakeFsEncrypt extends FakeFs {
 
   async closeResources() {
     if (this.method === "rclone-base64" && this.cipherRClone !== undefined) {
-      this.cipherRClone.closeResources();
+      if (this.useWarmCipherCache) {
+        rclone.releaseWarmCipherRclone(this.cipherRClone);
+      } else {
+        this.cipherRClone.closeResources();
+      }
     }
   }
 
@@ -500,7 +628,7 @@ export class FakeFsEncrypt extends FakeFs {
     }
 
     // below is for having password
-    const local = cloneDeep(input);
+    const local: Entity = { ...input };
     if (local.sizeEnc === undefined && local.size !== undefined) {
       // it's not filled yet, we fill it
       // local.size is possibly undefined if it's "prevSync" Entity
@@ -606,7 +734,7 @@ export class FakeFsEncrypt extends FakeFs {
     return results;
   }
 
-  async _encryptContent(content: ArrayBuffer) {
+  async _encryptContent(content: ArrayBuffer, transferable = false) {
     // console.debug("start encryptContent");
     if (this.password === "") {
       return content;
@@ -618,8 +746,10 @@ export class FakeFsEncrypt extends FakeFs {
       }
       return res;
     } else if (this.method === "rclone-base64") {
-      const res =
-        await this.cipherRClone!.encryptContentByCallingWorker(content);
+      const res = await this.cipherRClone!.encryptContentByCallingWorker(
+        content,
+        transferable
+      );
       if (res === undefined) {
         throw Error(`cannot encrypt content`);
       }

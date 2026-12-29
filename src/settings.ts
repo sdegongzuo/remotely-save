@@ -1136,6 +1136,18 @@ export class RemotelySaveSettingTabImpl extends PluginSettingTab {
       });
 
     new Setting(s3Div)
+      .setName(t("settings_s3_enableconditionalput"))
+      .setDesc(t("settings_s3_enableconditionalput_desc"))
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.s3.enableConditionalPut ?? false)
+          .onChange(async (val) => {
+            this.plugin.settings.s3.enableConditionalPut = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(s3Div)
       .setName(t("settings_checkonnectivity"))
       .setDesc(t("settings_checkonnectivity_desc"))
       .addButton(async (button) => {
@@ -2049,36 +2061,38 @@ export class RemotelySaveSettingTabImpl extends PluginSettingTab {
       .setDesc(t("settings_chooseservice_desc"))
       .addDropdown(async (dropdown) => {
         dropdown.addOption("s3", t("settings_chooseservice_s3"));
-        dropdown.addOption("dropbox", t("settings_chooseservice_dropbox"));
-        dropdown.addOption("webdav", t("settings_chooseservice_webdav"));
-        dropdown.addOption("onedrive", t("settings_chooseservice_onedrive"));
-        dropdown.addOption("webdis", t("settings_chooseservice_webdis"));
+        if (!isS3Only) {
+          dropdown.addOption("dropbox", t("settings_chooseservice_dropbox"));
+          dropdown.addOption("webdav", t("settings_chooseservice_webdav"));
+          dropdown.addOption("onedrive", t("settings_chooseservice_onedrive"));
+          dropdown.addOption("webdis", t("settings_chooseservice_webdis"));
 
-        dropdown.addOption("separator line", "-----");
-        (dropdown.selectEl.lastChild as HTMLElement).setAttribute(
-          "disabled",
-          "disabled"
-        );
+          dropdown.addOption("separator line", "-----");
+          (dropdown.selectEl.lastChild as HTMLElement).setAttribute(
+            "disabled",
+            "disabled"
+          );
 
-        dropdown.addOption(
-          "googledrive",
-          t("settings_chooseservice_googledrive")
-        );
-        dropdown.addOption(
-          "onedrivefull",
-          t("settings_chooseservice_onedrivefull")
-        );
-        dropdown.addOption("box", t("settings_chooseservice_box"));
-        dropdown.addOption("pcloud", t("settings_chooseservice_pcloud"));
-        dropdown.addOption(
-          "yandexdisk",
-          t("settings_chooseservice_yandexdisk")
-        );
-        dropdown.addOption("koofr", t("settings_chooseservice_koofr"));
-        dropdown.addOption(
-          "azureblobstorage",
-          t("settings_chooseservice_azureblobstorage")
-        );
+          dropdown.addOption(
+            "googledrive",
+            t("settings_chooseservice_googledrive")
+          );
+          dropdown.addOption(
+            "onedrivefull",
+            t("settings_chooseservice_onedrivefull")
+          );
+          dropdown.addOption("box", t("settings_chooseservice_box"));
+          dropdown.addOption("pcloud", t("settings_chooseservice_pcloud"));
+          dropdown.addOption(
+            "yandexdisk",
+            t("settings_chooseservice_yandexdisk")
+          );
+          dropdown.addOption("koofr", t("settings_chooseservice_koofr"));
+          dropdown.addOption(
+            "azureblobstorage",
+            t("settings_chooseservice_azureblobstorage")
+          );
+        }
 
         dropdown
           .setValue(this.plugin.settings.serviceType)
@@ -3141,7 +3155,7 @@ export class RemotelySaveSettingTabImpl extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_resetcache_button"));
         button.onClick(async () => {
-          await destroyDBs();
+          await destroyDBs(this.plugin.db);
           new Notice(t("settings_resetcache_notice"));
           this.plugin.unload();
         });

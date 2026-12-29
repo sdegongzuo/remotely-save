@@ -108,21 +108,28 @@ export class CipherRclone {
     const target = Math.min(this.maxWorkers, Math.max(1, desiredCount));
     while (this.workers.length < target) {
       const worker = this.workerFactory();
-      const idx = this.workers.length;
       this.workers.push(worker);
       const initP = this._initWorker(worker).catch((err) => {
-        // Roll back failed worker slot on error
+        // Roll back failed worker using live index (safe under concurrent failures)
         worker.terminate();
-        if (this.workers[idx] === worker) {
-          this.workers.splice(idx, 1);
-          this.workerInitPromises.splice(idx, 1);
+        const currentIdx = this.workers.indexOf(worker);
+        if (currentIdx !== -1) {
+          this.workers.splice(currentIdx, 1);
+          this.workerInitPromises.splice(currentIdx, 1);
         }
         throw err;
       });
       this.workerInitPromises.push(initP);
     }
-    await Promise.all(this.workerInitPromises.slice(0, target));
+    const promisesToAwait = this.workerInitPromises.slice(0, target);
+    const settled = await Promise.allSettled(promisesToAwait);
     this.init = this.workers.length > 0;
+    const firstRejected = settled.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    if (firstRejected !== undefined) {
+      throw firstRejected.reason;
+    }
   }
 
   async prepareByCallingWorker(): Promise<void> {
@@ -339,7 +346,8 @@ export class CipherRclone {
   }
 
   async encryptContentByCallingWorker(
-    input: ArrayBuffer
+    input: ArrayBuffer,
+    transferable = false
   ): Promise<ArrayBuffer> {
     try {
       const worker = await this._acquireWorkerForSingleOp();
@@ -348,8 +356,8 @@ export class CipherRclone {
 
         channel.port2.onmessage = (event) => {
           channel.port2.close();
-          const { outputContent } = event.data as RecvMsg;
-          if (outputContent === undefined) {
+          const { outputContent, status } = event.data as RecvMsg;
+          if (status === "error" || outputContent === undefined) {
             reject("unknown outputContent after encryptContentByCallingWorker");
           } else {
             resolve(outputContent);
@@ -361,15 +369,16 @@ export class CipherRclone {
           reject(event);
         };
 
+        const transferList: Transferable[] = transferable
+          ? [channel.port1, input]
+          : [channel.port1];
+
         worker.postMessage(
           {
             action: "encryptContent",
             inputContent: input,
           },
-          [
-            channel.port1,
-            // input // the array buffer might be re-used later, so we CANNOT transfer here
-          ]
+          transferList
         );
       });
     } finally {
@@ -417,5 +426,86 @@ export class CipherRclone {
     } finally {
       this.inFlightCount = Math.max(0, this.inFlightCount - 1);
     }
+  }
+}
+
+export const WARM_CIPHER_IDLE_TTL_MS = 60_000;
+
+interface WarmCipherEntry {
+  password: string;
+  cipher: CipherRclone;
+  refCount: number;
+  idleTtlMs: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+let warmCipherEntry: WarmCipherEntry | undefined;
+
+export function acquireWarmCipherRclone(
+  password: string,
+  workerNum = 5,
+  workerFactory?: () => Worker,
+  idleTtlMs = WARM_CIPHER_IDLE_TTL_MS
+): CipherRclone {
+  if (warmCipherEntry !== undefined && warmCipherEntry.password === password) {
+    if (warmCipherEntry.idleTimer !== undefined) {
+      clearTimeout(warmCipherEntry.idleTimer);
+      warmCipherEntry.idleTimer = undefined;
+    }
+    warmCipherEntry.idleTtlMs = idleTtlMs;
+    warmCipherEntry.refCount += 1;
+    return warmCipherEntry.cipher;
+  }
+
+  // Password changed: immediately terminate old warm cipher
+  clearWarmCipherCache();
+
+  const cipher = new CipherRclone(password, workerNum, workerFactory);
+  warmCipherEntry = {
+    password,
+    cipher,
+    refCount: 1,
+    idleTtlMs,
+    idleTimer: undefined,
+  };
+  return cipher;
+}
+
+export function releaseWarmCipherRclone(
+  cipher: CipherRclone,
+  idleTtlMs?: number
+): void {
+  if (warmCipherEntry === undefined || warmCipherEntry.cipher !== cipher) {
+    cipher.closeResources();
+    return;
+  }
+  warmCipherEntry.refCount = Math.max(0, warmCipherEntry.refCount - 1);
+  if (warmCipherEntry.refCount === 0) {
+    if (warmCipherEntry.idleTimer !== undefined) {
+      clearTimeout(warmCipherEntry.idleTimer);
+    }
+    const entry = warmCipherEntry;
+    const ttl = idleTtlMs ?? entry.idleTtlMs;
+    const timer = setTimeout(() => {
+      if (warmCipherEntry === entry && entry.refCount === 0) {
+        entry.cipher.closeResources();
+        warmCipherEntry = undefined;
+      }
+    }, ttl);
+    if (typeof (timer as any)?.unref === "function") {
+      (timer as any).unref();
+    }
+    entry.idleTimer = timer;
+  }
+}
+
+export function clearWarmCipherCache(): void {
+  if (warmCipherEntry !== undefined) {
+    if (warmCipherEntry.idleTimer !== undefined) {
+      clearTimeout(warmCipherEntry.idleTimer);
+      warmCipherEntry.idleTimer = undefined;
+    }
+    warmCipherEntry.cipher.closeResources();
+    warmCipherEntry = undefined;
   }
 }

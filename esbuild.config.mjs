@@ -46,10 +46,19 @@ const s3OnlyStripPlugin = {
       path: args.path,
       namespace: "s3-only-stub",
     }));
-    build.onLoad({ filter: /.*/, namespace: "s3-only-stub" }, () => ({
-      contents: "module.exports = {};",
-      loader: "js",
-    }));
+    build.onLoad({ filter: /.*/, namespace: "s3-only-stub" }, (args) => {
+      if (/(?:^|[\\/])account(?:\.ts)?$/.test(args.path)) {
+        return {
+          contents:
+            "export const checkProRunnableAndFixInplace = async () => {};",
+          loader: "js",
+        };
+      }
+      return {
+        contents: "module.exports = {};",
+        loader: "js",
+      };
+    });
   },
 };
 

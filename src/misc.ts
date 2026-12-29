@@ -166,6 +166,16 @@ export const compileUnicodeRegex = (pattern: string): RegExp => {
   }
 };
 
+export const normalizeEtag = (etag: string | undefined): string => {
+  if (!etag) {
+    return "";
+  }
+  return etag
+    .trim()
+    .replace(/^W\//i, "")
+    .replace(/^"+|"+$/g, "");
+};
+
 export const isVaildText = (a: string) => {
   if (a === undefined) {
     return false;
@@ -447,6 +457,8 @@ export const statFix = async (vault: Vault, path: string) => {
   return s;
 };
 
+export const RS_META_FOLDER = "_rs_meta";
+
 export const isSpecialFolderNameToSkip = (
   x: string,
   more: string[] | undefined
@@ -465,6 +477,13 @@ export const isSpecialFolderNameToSkip = (
     "thumbs.db",
     "Thumbs.db",
   ].concat(more !== undefined ? more : []);
+  if (
+    x === RS_META_FOLDER ||
+    x === `${RS_META_FOLDER}/` ||
+    x.startsWith(`${RS_META_FOLDER}/`)
+  ) {
+    return true;
+  }
   for (const iterator of specialFolders) {
     if (
       x === iterator ||

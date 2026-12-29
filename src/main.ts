@@ -280,243 +280,258 @@ export default class RemotelySavePlugin extends Plugin {
       return;
     }
 
-    await this.ensureDBReady();
-
+    // Acquire sync lock immediately before any async work (e.g. ensureDBReady)
+    // so concurrent triggers cannot race into syncer().
+    this.isSyncing = true;
     let profiler: Profiler | undefined = undefined;
-    if (this.settings.profiler?.enable ?? false) {
-      const { Profiler: ProfilerCtor } =
-        require("./profiler") as typeof import("./profiler");
-      profiler = new ProfilerCtor(
-        undefined,
-        this.settings.profiler?.enablePrinting ?? false,
-        this.settings.profiler?.recordSize ?? false
+    let fsEncrypt: { closeResources: () => void } | undefined = undefined;
+
+    try {
+      await this.ensureDBReady();
+
+      if (this.settings.profiler?.enable ?? false) {
+        const { Profiler: ProfilerCtor } =
+          require("./profiler") as typeof import("./profiler");
+        profiler = new ProfilerCtor(
+          undefined,
+          this.settings.profiler?.enablePrinting ?? false,
+          this.settings.profiler?.recordSize ?? false
+        );
+      }
+      const { FakeFsLocal } =
+        require("./fsLocal") as typeof import("./fsLocal");
+      const { FakeFsEncrypt } =
+        require("./fsEncrypt") as typeof import("./fsEncrypt");
+      const { syncer } =
+        require("../pro/src/sync") as typeof import("../pro/src/sync");
+      const fsLocal = new FakeFsLocal(
+        this.app.vault,
+        this.settings.syncConfigDir ?? false,
+        this.settings.syncBookmarks ?? false,
+        this.app.vault.configDir,
+        this.manifest.id,
+        profiler,
+        this.settings.deleteToWhere ?? "system"
       );
-    }
-    const { FakeFsLocal } = require("./fsLocal") as typeof import("./fsLocal");
-    const { FakeFsEncrypt } =
-      require("./fsEncrypt") as typeof import("./fsEncrypt");
-    const { syncer } =
-      require("../pro/src/sync") as typeof import("../pro/src/sync");
-    const fsLocal = new FakeFsLocal(
-      this.app.vault,
-      this.settings.syncConfigDir ?? false,
-      this.settings.syncBookmarks ?? false,
-      this.app.vault.configDir,
-      this.manifest.id,
-      profiler,
-      this.settings.deleteToWhere ?? "system"
-    );
-    const fsRemote = getClient(
-      this.settings,
-      this.app.vault.getName(),
-      async () => await this.saveSettings()
-    );
-    const fsEncrypt = new FakeFsEncrypt(
-      fsRemote,
-      this.settings.password ?? "",
-      this.settings.encryptionMethod ?? "rclone-base64"
-    );
-
-    const profileID = this.getCurrProfileID();
-
-    const getProtectError = (
-      protectModifyPercentage: number,
-      realModifyDeleteCount: number,
-      allFilesCount: number
-    ) => {
-      const percent = ((100 * realModifyDeleteCount) / allFilesCount).toFixed(
-        1
+      const fsRemote = getClient(
+        this.settings,
+        this.app.vault.getName(),
+        async () => await this.saveSettings()
       );
-      const res = t("syncrun_abort_protectmodifypercentage", {
-        protectModifyPercentage,
-        realModifyDeleteCount,
-        allFilesCount,
-        percent,
-      });
-      return res;
-    };
+      const fsEncryptInstance = new FakeFsEncrypt(
+        fsRemote,
+        this.settings.password ?? "",
+        this.settings.encryptionMethod ?? "rclone-base64"
+      );
+      fsEncrypt = fsEncryptInstance;
 
-    const notifyFunc = async (s: SyncTriggerSourceType, step: number) => {
-      switch (step) {
-        case 0:
-          if (s === "dry") {
-            if (this.settings.currLogLevel === "info") {
-              getNotice(s, t("syncrun_shortstep0"));
-            } else {
-              getNotice(s, t("syncrun_step0"));
+      const profileID = this.getCurrProfileID();
+
+      const getProtectError = (
+        protectModifyPercentage: number,
+        realModifyDeleteCount: number,
+        allFilesCount: number
+      ) => {
+        const percent = ((100 * realModifyDeleteCount) / allFilesCount).toFixed(
+          1
+        );
+        const res = t("syncrun_abort_protectmodifypercentage", {
+          protectModifyPercentage,
+          realModifyDeleteCount,
+          allFilesCount,
+          percent,
+        });
+        return res;
+      };
+
+      const notifyFunc = async (s: SyncTriggerSourceType, step: number) => {
+        switch (step) {
+          case 0:
+            if (s === "dry") {
+              if (this.settings.currLogLevel === "info") {
+                getNotice(s, t("syncrun_shortstep0"));
+              } else {
+                getNotice(s, t("syncrun_step0"));
+              }
             }
-          }
 
-          break;
+            break;
 
-        case 1:
-          if (this.settings.currLogLevel === "info") {
-            getNotice(
-              s,
-              t("syncrun_shortstep1", {
-                serviceType: this.settings.serviceType,
-              })
-            );
-          } else {
-            getNotice(
-              s,
-              t("syncrun_step1", {
-                serviceType: this.settings.serviceType,
-              })
-            );
-          }
-          break;
-
-        case 2:
-          if (this.settings.currLogLevel === "info") {
-            // pass
-          } else {
-            getNotice(s, t("syncrun_step2"));
-          }
-          break;
-
-        case 3:
-          if (this.settings.currLogLevel === "info") {
-            // pass
-          } else {
-            getNotice(s, t("syncrun_step3"));
-          }
-          break;
-
-        case 4:
-          if (this.settings.currLogLevel === "info") {
-            // pass
-          } else {
-            getNotice(s, t("syncrun_step4"));
-          }
-          break;
-
-        case 5:
-          if (this.settings.currLogLevel === "info") {
-            // pass
-          } else {
-            getNotice(s, t("syncrun_step5"));
-          }
-          break;
-
-        case 6:
-          if (this.settings.currLogLevel === "info") {
-            // pass
-          } else {
-            getNotice(s, t("syncrun_step6"));
-          }
-          break;
-
-        case 7:
-          if (s === "dry") {
+          case 1:
             if (this.settings.currLogLevel === "info") {
-              getNotice(s, t("syncrun_shortstep2skip"));
+              getNotice(
+                s,
+                t("syncrun_shortstep1", {
+                  serviceType: this.settings.serviceType,
+                })
+              );
             } else {
-              getNotice(s, t("syncrun_step7skip"));
+              getNotice(
+                s,
+                t("syncrun_step1", {
+                  serviceType: this.settings.serviceType,
+                })
+              );
             }
-          } else {
+            break;
+
+          case 2:
             if (this.settings.currLogLevel === "info") {
               // pass
             } else {
-              getNotice(s, t("syncrun_step7"));
+              getNotice(s, t("syncrun_step2"));
             }
-          }
-          break;
+            break;
 
-        case 8:
-          if (this.settings.currLogLevel === "info") {
-            getNotice(s, t("syncrun_shortstep2"));
-          } else {
-            getNotice(s, t("syncrun_step8"));
-          }
-          break;
+          case 3:
+            if (this.settings.currLogLevel === "info") {
+              // pass
+            } else {
+              getNotice(s, t("syncrun_step3"));
+            }
+            break;
 
-        default:
-          throw Error(`unknown step=${step} for showing notice`);
-      }
-    };
+          case 4:
+            if (this.settings.currLogLevel === "info") {
+              // pass
+            } else {
+              getNotice(s, t("syncrun_step4"));
+            }
+            break;
 
-    const errNotifyFunc = async (s: SyncTriggerSourceType, error: Error) => {
-      console.error(error);
-      if (error instanceof AggregateError) {
-        for (const e of error.errors) {
-          getNotice(s, e.message, 10 * 1000);
+          case 5:
+            if (this.settings.currLogLevel === "info") {
+              // pass
+            } else {
+              getNotice(s, t("syncrun_step5"));
+            }
+            break;
+
+          case 6:
+            if (this.settings.currLogLevel === "info") {
+              // pass
+            } else {
+              getNotice(s, t("syncrun_step6"));
+            }
+            break;
+
+          case 7:
+            if (s === "dry") {
+              if (this.settings.currLogLevel === "info") {
+                getNotice(s, t("syncrun_shortstep2skip"));
+              } else {
+                getNotice(s, t("syncrun_step7skip"));
+              }
+            } else {
+              if (this.settings.currLogLevel === "info") {
+                // pass
+              } else {
+                getNotice(s, t("syncrun_step7"));
+              }
+            }
+            break;
+
+          case 8:
+            if (this.settings.currLogLevel === "info") {
+              getNotice(s, t("syncrun_shortstep2"));
+            } else {
+              getNotice(s, t("syncrun_step8"));
+            }
+            break;
+
+          default:
+            throw Error(`unknown step=${step} for showing notice`);
         }
-      } else {
-        getNotice(s, error?.message ?? "error while sync", 10 * 1000);
-      }
-    };
+      };
 
-    const ribboonFunc = async (s: SyncTriggerSourceType, step: number) => {
-      if (step === 1) {
-        if (this.syncRibbon !== undefined) {
-          setIcon(this.syncRibbon, iconNameSyncRunning);
-          this.syncRibbon.setAttribute(
-            "aria-label",
-            t("syncrun_syncingribbon", {
-              pluginName: this.manifest.name,
-              triggerSource: s,
-            })
+      const errNotifyFunc = async (s: SyncTriggerSourceType, error: Error) => {
+        console.error(error);
+        if (error instanceof AggregateError) {
+          for (const e of error.errors) {
+            getNotice(s, e.message, 10 * 1000);
+          }
+        } else {
+          getNotice(s, error?.message ?? "error while sync", 10 * 1000);
+        }
+      };
+
+      const ribboonFunc = async (s: SyncTriggerSourceType, step: number) => {
+        if (step === 1) {
+          if (this.syncRibbon !== undefined) {
+            setIcon(this.syncRibbon, iconNameSyncRunning);
+            this.syncRibbon.setAttribute(
+              "aria-label",
+              t("syncrun_syncingribbon", {
+                pluginName: this.manifest.name,
+                triggerSource: s,
+              })
+            );
+          }
+        } else if (step === 8) {
+          // last step
+          if (this.syncRibbon !== undefined) {
+            setIcon(this.syncRibbon, iconNameSyncWait);
+            const originLabel = `${this.manifest.name}`;
+            this.syncRibbon.setAttribute("aria-label", originLabel);
+          }
+        }
+      };
+
+      const statusBarFunc = async (
+        s: SyncTriggerSourceType,
+        step: number,
+        everythingOk: boolean
+      ) => {
+        if (step === 1) {
+          // change status to "syncing..." on statusbar
+          this.updateLastSyncMsg(s, "syncing", -1, -1);
+        } else if (step === 8 && everythingOk) {
+          const ts = Date.now();
+          await upsertLastSuccessSyncTimeByVault(
+            this.db,
+            this.vaultRandomID,
+            ts
           );
+          this.updateLastSyncMsg(s, "not_syncing", ts, null); // hack: 'not_syncing'
+        } else if (!everythingOk) {
+          const ts = Date.now();
+          await upsertLastFailedSyncTimeByVault(
+            this.db,
+            this.vaultRandomID,
+            ts
+          );
+          this.updateLastSyncMsg(s, "not_syncing", null, ts);
         }
-      } else if (step === 8) {
-        // last step
-        if (this.syncRibbon !== undefined) {
-          setIcon(this.syncRibbon, iconNameSyncWait);
-          const originLabel = `${this.manifest.name}`;
-          this.syncRibbon.setAttribute("aria-label", originLabel);
-        }
-      }
-    };
+      };
 
-    const statusBarFunc = async (
-      s: SyncTriggerSourceType,
-      step: number,
-      everythingOk: boolean
-    ) => {
-      if (step === 1) {
-        // change status to "syncing..." on statusbar
-        this.updateLastSyncMsg(s, "syncing", -1, -1);
-      } else if (step === 8 && everythingOk) {
-        const ts = Date.now();
-        await upsertLastSuccessSyncTimeByVault(this.db, this.vaultRandomID, ts);
-        this.updateLastSyncMsg(s, "not_syncing", ts, null); // hack: 'not_syncing'
-      } else if (!everythingOk) {
-        const ts = Date.now();
-        await upsertLastFailedSyncTimeByVault(this.db, this.vaultRandomID, ts);
-        this.updateLastSyncMsg(s, "not_syncing", null, ts);
-      }
-    };
+      const markIsSyncingFunc = async (isSyncing: boolean) => {
+        this.isSyncing = isSyncing;
+      };
 
-    const markIsSyncingFunc = async (isSyncing: boolean) => {
-      this.isSyncing = isSyncing;
-    };
+      const callbackSyncProcess = async (
+        s: SyncTriggerSourceType,
+        realCounter: number,
+        realTotalCount: number,
+        pathName: string,
+        decision: string
+      ) => {
+        this.setCurrSyncMsg(
+          t,
+          s,
+          realCounter,
+          realTotalCount,
+          pathName,
+          decision,
+          triggerSource
+        );
+      };
 
-    const callbackSyncProcess = async (
-      s: SyncTriggerSourceType,
-      realCounter: number,
-      realTotalCount: number,
-      pathName: string,
-      decision: string
-    ) => {
-      this.setCurrSyncMsg(
-        t,
-        s,
-        realCounter,
-        realTotalCount,
-        pathName,
-        decision,
-        triggerSource
-      );
-    };
+      const configSaver = async () => await this.saveSettings();
 
-    const configSaver = async () => await this.saveSettings();
-
-    try {
       await syncer(
         fsLocal,
         fsRemote,
-        fsEncrypt,
+        fsEncryptInstance,
         profiler,
         this.db,
         triggerSource,
@@ -535,7 +550,7 @@ export default class RemotelySavePlugin extends Plugin {
         callbackSyncProcess
       );
     } finally {
-      fsEncrypt.closeResources();
+      fsEncrypt?.closeResources();
       (profiler as Profiler | undefined)?.clear();
       this.isSyncing = false;
     }
@@ -1319,6 +1334,10 @@ export default class RemotelySavePlugin extends Plugin {
     }
     if (this.settings.s3.generateFolderObject === undefined) {
       this.settings.s3.generateFolderObject = false;
+      dirty = true;
+    }
+    if (this.settings.s3.enableConditionalPut === undefined) {
+      this.settings.s3.enableConditionalPut = false;
       dirty = true;
     }
     if (this.settings.ignorePaths === undefined) {

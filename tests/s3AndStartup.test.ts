@@ -5,9 +5,15 @@ import { DEFAULT_S3_CONFIG } from "../src/defaultConfigs";
 import { CipherRclone } from "../src/encryptRClone";
 import { FakeFsS3 } from "../src/fsS3";
 import { I18n } from "../src/i18n";
-import { createLazyInternalDBs } from "../src/localdb";
+import {
+  type InternalDBs,
+  clearSyncTimeCache,
+  createLazyInternalDBs,
+  getLastSuccessSyncTimeByVault,
+  upsertLastSuccessSyncTimeByVault,
+} from "../src/localdb";
 import { lookupContentType } from "../src/mimeTypes";
-import { compileUnicodeRegex } from "../src/misc";
+import { compileUnicodeRegex, normalizeEtag } from "../src/misc";
 import {
   MULTIPART_THRESHOLD_BYTES,
   NativeS3Client,
@@ -660,5 +666,139 @@ describe("Phase 2 S3 Performance & Reliability (S6/S7/S8/S9/S10)", () => {
       checkUrl.includes("max-keys=1"),
       `expected max-keys=1 in ${checkUrl}`
     );
+  });
+});
+
+describe("Review Regression Fixes (Items 1-9)", () => {
+  it("Item 2: CompleteMultipartUpload HTTP 200 <Error> XML throws and aborts upload", async () => {
+    let aborted = false;
+    const transport = async (
+      req: S3TransportRequest
+    ): Promise<S3TransportResponse> => {
+      if (req.method === "POST" && req.url.includes("uploads=")) {
+        return xmlResponse(
+          `<InitiateMultipartUploadResult><UploadId>up-err</UploadId></InitiateMultipartUploadResult>`
+        );
+      }
+      if (req.method === "PUT" && req.url.includes("partNumber=")) {
+        return {
+          status: 200,
+          headers: { etag: '"part-etag"' },
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      if (req.method === "POST" && req.url.includes("uploadId=up-err")) {
+        return xmlResponse(
+          `<Error><Code>InternalError</Code><Message>Assembly failed</Message></Error>`,
+          200
+        );
+      }
+      if (req.method === "DELETE" && req.url.includes("uploadId=up-err")) {
+        aborted = true;
+        return { status: 204, headers: {}, arrayBuffer: new ArrayBuffer(0) };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const fs = new FakeFsS3(makeS3Config(), { transport, maxRetries: 0 });
+    const bigBuf = new ArrayBuffer(MULTIPART_THRESHOLD_BYTES + 1024);
+    let caught: unknown;
+    try {
+      await fs.writeFile("big.bin", bigBuf, 1700000000000, 1700000000000);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof S3HttpError);
+    assert.strictEqual((caught as S3HttpError).code, "InternalError");
+    assert.strictEqual(aborted, true, "must abort failed multipart upload");
+  });
+
+  it("Item 4: CipherRclone rolls back concurrent worker init failures without index drift", async () => {
+    let count = 0;
+    let terminatedCount = 0;
+    const factory = () => {
+      const id = ++count;
+      return {
+        postMessage(msg: any, transfer?: any[]) {
+          const port: MessagePort = transfer![0];
+          if (msg.action === "prepare") {
+            // Workers 1 and 2 fail out of order; worker 3 succeeds
+            const delayMs = id === 1 ? 20 : id === 2 ? 5 : 10;
+            setTimeout(() => {
+              port.postMessage({ status: id <= 2 ? "error" : "ok" });
+              port.close();
+            }, delayMs);
+          }
+        },
+        terminate() {
+          terminatedCount += 1;
+        },
+      } as unknown as Worker;
+    };
+
+    const cipher = new CipherRclone("pw", 3, factory);
+    await assert.rejects(cipher.ensureWorkers(3));
+    assert.strictEqual(terminatedCount, 2);
+    assert.strictEqual(cipher.workers.length, 1);
+    cipher.closeResources();
+    assert.strictEqual(terminatedCount, 3);
+  });
+
+  it("Item 5: rmBatch skips synthetic folders but deletes non-cached real S3 folder objects", async () => {
+    const deletedOnRemote: string[] = [];
+    const transport = async (
+      req: S3TransportRequest
+    ): Promise<S3TransportResponse> => {
+      if (req.method === "POST" && req.url.includes("delete=")) {
+        const bodyStr = typeof req.body === "string" ? req.body : "";
+        const keys = Array.from(bodyStr.matchAll(/<Key>(.*?)<\/Key>/g)).map(
+          (m) => m[1]
+        );
+        deletedOnRemote.push(...keys);
+        return xmlResponse(
+          `<DeleteResult>${keys.map((k) => `<Deleted><Key>${k}</Key></Deleted>`).join("")}</DeleteResult>`
+        );
+      }
+      throw new Error(`Unexpected: ${req.method} ${req.url}`);
+    };
+
+    const fs = new FakeFsS3(makeS3Config({ generateFolderObject: false }), {
+      transport,
+    });
+    // Mark synth/ as a synthetic folder; legacy-real/ is NOT in synthFoldersCache
+    await fs.mkdir("synth/");
+    const res = await fs.rmBatch(["synth/", "legacy-real/", "a.md"]);
+    assert.deepStrictEqual(deletedOnRemote, ["legacy-real/", "a.md"]);
+    assert.strictEqual(res.errors.length, 0);
+    assert.strictEqual(res.deleted.length, 3);
+  });
+
+  it("Item 7 & 8 & 9: localdb sync-time cache is per-db, enableConditionalPut defaults false, normalizeEtag works", async () => {
+    const makeMockDb = (initialVal: number | null) => {
+      const store = new Map<string, number>();
+      if (initialVal !== null) {
+        store.set("v1-lastSuccessSyncMillis", initialVal);
+      }
+      return {
+        simpleKVForMiscTbl: {
+          getItem: async (k: string) => store.get(k) ?? null,
+          setItem: async (k: string, v: number) => {
+            store.set(k, v);
+          },
+        },
+      } as unknown as InternalDBs;
+    };
+
+    const db1 = makeMockDb(1000);
+    const db2 = makeMockDb(2000);
+    await upsertLastSuccessSyncTimeByVault(db1, "v1", 9999);
+    assert.strictEqual(await getLastSuccessSyncTimeByVault(db1, "v1"), 9999);
+    // Separate InternalDBs instance must not observe db1's cached value
+    assert.strictEqual(await getLastSuccessSyncTimeByVault(db2, "v1"), 2000);
+    clearSyncTimeCache(db1);
+
+    assert.strictEqual(DEFAULT_S3_CONFIG.enableConditionalPut, false);
+    assert.strictEqual(normalizeEtag('W/"abc123"'), "abc123");
+    assert.strictEqual(normalizeEtag(' "def" '), "def");
   });
 });

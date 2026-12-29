@@ -10,6 +10,7 @@ export interface RmBatchResult {
 export interface WriteFileConditionOptions {
   ifMatch?: string;
   ifNoneMatch?: string;
+  transferContent?: boolean;
 }
 
 export abstract class FakeFs {
@@ -33,7 +34,17 @@ export abstract class FakeFs {
    */
   rmBatch?(keys: string[]): Promise<RmBatchResult>;
   /**
-   * Optional previous sync metadata hint (e.g. S3 ETag cache to avoid redundant HeadObject).
+   * Optional server-side copy API (e.g. S3 CopyObject for zero-egress rename).
+   */
+  copyObject?(
+    srcKey: string,
+    dstKey: string,
+    mtime?: number,
+    ctime?: number
+  ): Promise<Entity>;
+  /**
+   * Optional previous sync metadata hint (e.g. S3 ETag cache to avoid redundant HeadObject,
+   * and encrypted filename reverse cache to avoid redundant decryption).
    */
   setPrevSyncHint?(prevEntities: Entity[]): void;
   abstract checkConnect(callbackFunc?: any): Promise<boolean>;

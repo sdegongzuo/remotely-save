@@ -197,6 +197,8 @@
   "settings_s3_generatefolderobject_desc": "S3 doesn't have \"real\" folder. If you set \"Generate\" here (or use old version), the plugin will upload a zero-byte object ending with \"/\" to represent the folder. In the new version, the plugin skips generating folder object by default.",
   "settings_s3_generatefolderobject_notgenerate": "Not generate (default)",
   "settings_s3_generatefolderobject_generate": "Generate",
+  "settings_s3_enableconditionalput": "Conditional Put (Optimistic Lock)",
+  "settings_s3_enableconditionalput_desc": "Send If-Match / If-None-Match headers when uploading to S3 (AWS S3, Cloudflare R2, MinIO) to prevent silently overwriting concurrent remote changes.",
   "settings_s3_connect_succ": "Great! The bucket can be accessed.",
   "settings_s3_connect_fail": "The S3 bucket cannot be reached.",
   "settings_dropbox": "Remote For Dropbox",

@@ -55,6 +55,11 @@ interface SyncPlanRecord {
   vaultRandomID: string;
 }
 
+export interface SyncTimeCache {
+  success: Map<string, number | null>;
+  failed: Map<string, number | null>;
+}
+
 export interface InternalDBs {
   versionTbl: LocalForage;
   syncPlansTbl: LocalForage;
@@ -76,6 +81,9 @@ export interface InternalDBs {
    * But we cannot remove it. Because we want to migrate the old data.
    */
   syncMappingTbl: LocalForage;
+
+  syncTimeCache?: SyncTimeCache;
+  prevSyncMemCache?: Map<string, Map<string, Entity>>;
 }
 
 /**
@@ -194,7 +202,14 @@ const createLazyStore = (storeName: string): (() => LocalForage) => {
 };
 
 export const createLazyInternalDBs = (): InternalDBs => {
-  const stores: Record<keyof InternalDBs, () => LocalForage> = {
+  type StoreKey = Exclude<
+    keyof InternalDBs,
+    "syncTimeCache" | "prevSyncMemCache"
+  >;
+  const stores: Record<
+    Exclude<keyof InternalDBs, "syncTimeCache" | "prevSyncMemCache">,
+    () => LocalForage
+  > = {
     versionTbl: createLazyStore(DEFAULT_TBL_VERSION),
     syncPlansTbl: createLazyStore(DEFAULT_SYNC_PLANS_HISTORY),
     vaultRandomIDMappingTbl: createLazyStore(
@@ -210,7 +225,7 @@ export const createLazyInternalDBs = (): InternalDBs => {
   };
 
   const db = {} as InternalDBs;
-  for (const key of Object.keys(stores) as (keyof InternalDBs)[]) {
+  for (const key of Object.keys(stores) as StoreKey[]) {
     Object.defineProperty(db, key, {
       get: stores[key],
       enumerable: true,
@@ -290,16 +305,24 @@ export const prepareDBs = async (
   };
 };
 
-const lastSuccessSyncTimeCache = new Map<string, number | null>();
-const lastFailedSyncTimeCache = new Map<string, number | null>();
-
-export const clearSyncTimeCache = () => {
-  lastSuccessSyncTimeCache.clear();
-  lastFailedSyncTimeCache.clear();
+const getSyncTimeCache = (db: InternalDBs): SyncTimeCache => {
+  if (db.syncTimeCache === undefined) {
+    db.syncTimeCache = {
+      success: new Map<string, number | null>(),
+      failed: new Map<string, number | null>(),
+    };
+  }
+  return db.syncTimeCache;
 };
 
-export const destroyDBs = async () => {
-  clearSyncTimeCache();
+export const clearSyncTimeCache = (db?: InternalDBs) => {
+  db?.syncTimeCache?.success.clear();
+  db?.syncTimeCache?.failed.clear();
+  db?.prevSyncMemCache?.clear();
+};
+
+export const destroyDBs = async (db?: InternalDBs) => {
+  clearSyncTimeCache(db);
   // await localforage.dropInstance({
   //   name: DEFAULT_DB_NAME,
   // });
@@ -371,15 +394,37 @@ export const insertSyncPlanRecordByVault = async (
   db: InternalDBs,
   syncPlan: SyncPlanType,
   vaultRandomID: string,
-  remoteType: SUPPORTED_SERVICES_TYPE
+  remoteType: SUPPORTED_SERVICES_TYPE,
+  deltaOnly = true
 ) => {
+  let planToSave: SyncPlanType = syncPlan;
+  if (deltaOnly) {
+    let hasChange = false;
+    const filtered: SyncPlanType = {};
+    for (const key of Object.keys(syncPlan)) {
+      if (key === "/$@meta") {
+        filtered[key] = syncPlan[key];
+        continue;
+      }
+      if (syncPlan[key]?.change) {
+        filtered[key] = syncPlan[key];
+        hasChange = true;
+      }
+    }
+    // P1: Zero IDB writes when 0 items changed during steady-state sync.
+    if (!hasChange) {
+      return;
+    }
+    planToSave = filtered;
+  }
+
   const now = Date.now();
   const record = {
     ts: now,
     tsFmt: unixTimeToStr(now),
     vaultRandomID: vaultRandomID,
     remoteType: remoteType,
-    syncPlan: JSON.stringify(syncPlan),
+    syncPlan: JSON.stringify(planToSave),
   } as SyncPlanRecord;
   await db.syncPlansTbl.setItem(`${vaultRandomID}\t${now}`, record);
 };
@@ -450,28 +495,164 @@ export const clearExpiredSyncPlanRecords = async (db: InternalDBs) => {
   await db.syncPlansTbl.removeItems(Array.from(keysToRemove));
 };
 
+const getPrevSyncCacheKey = (vaultRandomID: string, profileID: string) =>
+  `${vaultRandomID}\t${profileID}`;
+
+const getOrCreatePrevSyncProfileCache = (
+  db: InternalDBs,
+  vaultRandomID: string,
+  profileID: string
+): Map<string, Entity> | undefined => {
+  return db.prevSyncMemCache?.get(
+    getPrevSyncCacheKey(vaultRandomID, profileID)
+  );
+};
+
+export const invalidatePrevSyncCache = (
+  db: InternalDBs,
+  vaultRandomID?: string,
+  profileID?: string
+) => {
+  if (!db.prevSyncMemCache) {
+    return;
+  }
+  if (vaultRandomID === undefined) {
+    db.prevSyncMemCache.clear();
+    return;
+  }
+  if (profileID !== undefined) {
+    db.prevSyncMemCache.delete(getPrevSyncCacheKey(vaultRandomID, profileID));
+    return;
+  }
+  const prefix = `${vaultRandomID}\t`;
+  for (const k of Array.from(db.prevSyncMemCache.keys())) {
+    if (k.startsWith(prefix)) {
+      db.prevSyncMemCache.delete(k);
+    }
+  }
+};
+
+export const getPrevSyncMapByVaultAndProfile = async (
+  db: InternalDBs,
+  vaultRandomID: string,
+  profileID: string
+): Promise<Map<string, Entity>> => {
+  const cached = getOrCreatePrevSyncProfileCache(db, vaultRandomID, profileID);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const prefix = `${vaultRandomID}\t${profileID}\t`;
+  const matchingKeys = (await db.prevSyncRecordsTbl.keys()).filter((key) =>
+    key.startsWith(prefix)
+  );
+  const map = new Map<string, Entity>();
+  if (matchingKeys.length > 0) {
+    const kv: Record<string, Entity | null> =
+      await db.prevSyncRecordsTbl.getItems(matchingKeys);
+    for (const key of matchingKeys) {
+      const val = kv[key];
+      if (val !== null && val !== undefined && val.key !== undefined) {
+        map.set(val.key, val);
+      }
+    }
+  }
+  if (db.prevSyncMemCache === undefined) {
+    db.prevSyncMemCache = new Map<string, Map<string, Entity>>();
+  }
+  db.prevSyncMemCache.set(getPrevSyncCacheKey(vaultRandomID, profileID), map);
+  return map;
+};
+
 export const getAllPrevSyncRecordsByVaultAndProfile = async (
   db: InternalDBs,
   vaultRandomID: string,
   profileID: string
 ) => {
-  const prefix = `${vaultRandomID}\t${profileID}\t`;
-  const matchingKeys = (await db.prevSyncRecordsTbl.keys()).filter((key) =>
-    key.startsWith(prefix)
+  const map = await getPrevSyncMapByVaultAndProfile(
+    db,
+    vaultRandomID,
+    profileID
   );
-  if (matchingKeys.length === 0) {
-    return [];
+  return Array.from(map.values());
+};
+
+export interface PrevSyncBatchMutation {
+  upserts: Entity[];
+  deletes: string[];
+}
+
+/**
+ * P1: Write-Through memory index + single native IndexedDB readwrite transaction commit.
+ * When both upserts and deletes are empty, performs 0 IDB writes.
+ */
+export const commitPrevSyncBatchByVaultAndProfile = async (
+  db: InternalDBs,
+  vaultRandomID: string,
+  profileID: string,
+  mutation: PrevSyncBatchMutation
+): Promise<void> => {
+  const { upserts, deletes } = mutation;
+  if (upserts.length === 0 && deletes.length === 0) {
+    return;
   }
-  const kv: Record<string, Entity | null> =
-    await db.prevSyncRecordsTbl.getItems(matchingKeys);
-  const res: Entity[] = [];
-  for (const key of matchingKeys) {
-    const val = kv[key];
-    if (val !== null && val !== undefined) {
-      res.push(val);
+
+  const cached = getOrCreatePrevSyncProfileCache(db, vaultRandomID, profileID);
+  if (cached !== undefined) {
+    for (const delKey of deletes) {
+      cached.delete(delKey);
+    }
+    for (const entity of upserts) {
+      if (entity.key !== undefined) {
+        cached.set(entity.key, entity);
+      }
     }
   }
-  return res;
+
+  const prefix = `${vaultRandomID}\t${profileID}\t`;
+  const tbl = db.prevSyncRecordsTbl as any;
+  const nativeDb: IDBDatabase | undefined = tbl?._dbInfo?.db;
+  const storeName: string | undefined = tbl?._dbInfo?.storeName;
+
+  if (
+    nativeDb !== undefined &&
+    storeName !== undefined &&
+    typeof nativeDb.transaction === "function"
+  ) {
+    await new Promise<void>((resolve, reject) => {
+      try {
+        const tx = nativeDb.transaction(storeName, "readwrite");
+        const store = tx.objectStore(storeName);
+        for (const delKey of deletes) {
+          store.delete(`${prefix}${delKey}`);
+        }
+        for (const entity of upserts) {
+          if (entity.key !== undefined) {
+            store.put(entity, `${prefix}${entity.key}`);
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () =>
+          reject(tx.error ?? new Error("IDB batch commit failed"));
+        tx.onabort = () =>
+          reject(tx.error ?? new Error("IDB batch commit aborted"));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    return;
+  }
+
+  // Fallback for Node unit tests / non-IDB localForage drivers
+  const ops: Promise<any>[] = [];
+  for (const delKey of deletes) {
+    ops.push(db.prevSyncRecordsTbl.removeItem(`${prefix}${delKey}`));
+  }
+  for (const entity of upserts) {
+    if (entity.key !== undefined) {
+      ops.push(db.prevSyncRecordsTbl.setItem(`${prefix}${entity.key}`, entity));
+    }
+  }
+  await Promise.all(ops);
 };
 
 export const upsertPrevSyncRecordByVaultAndProfile = async (
@@ -480,6 +661,10 @@ export const upsertPrevSyncRecordByVaultAndProfile = async (
   profileID: string,
   prevSync: Entity
 ) => {
+  const cached = getOrCreatePrevSyncProfileCache(db, vaultRandomID, profileID);
+  if (cached !== undefined && prevSync.key !== undefined) {
+    cached.set(prevSync.key, prevSync);
+  }
   await db.prevSyncRecordsTbl.setItem(
     `${vaultRandomID}\t${profileID}\t${prevSync.key}`,
     prevSync
@@ -492,6 +677,10 @@ export const clearPrevSyncRecordByVaultAndProfile = async (
   profileID: string,
   key: string
 ) => {
+  const cached = getOrCreatePrevSyncProfileCache(db, vaultRandomID, profileID);
+  if (cached !== undefined) {
+    cached.delete(key);
+  }
   await db.prevSyncRecordsTbl.removeItem(
     `${vaultRandomID}\t${profileID}\t${key}`
   );
@@ -501,6 +690,7 @@ export const clearAllPrevSyncRecordByVault = async (
   db: InternalDBs,
   vaultRandomID: string
 ) => {
+  invalidatePrevSyncCache(db, vaultRandomID);
   const keys = (await db.prevSyncRecordsTbl.keys()).filter((x) =>
     x.startsWith(`${vaultRandomID}\t`)
   );
@@ -517,7 +707,7 @@ export const upsertLastSuccessSyncTimeByVault = async (
   vaultRandomID: string,
   millis: number
 ) => {
-  lastSuccessSyncTimeCache.set(vaultRandomID, millis);
+  getSyncTimeCache(db).success.set(vaultRandomID, millis);
   await db.simpleKVForMiscTbl.setItem(
     `${vaultRandomID}-lastSuccessSyncMillis`,
     millis
@@ -528,13 +718,14 @@ export const getLastSuccessSyncTimeByVault = async (
   db: InternalDBs,
   vaultRandomID: string
 ) => {
-  if (lastSuccessSyncTimeCache.has(vaultRandomID)) {
-    return lastSuccessSyncTimeCache.get(vaultRandomID);
+  const cache = getSyncTimeCache(db).success;
+  if (cache.has(vaultRandomID)) {
+    return cache.get(vaultRandomID);
   }
   const val = (await db.simpleKVForMiscTbl.getItem(
     `${vaultRandomID}-lastSuccessSyncMillis`
   )) as number | null | undefined;
-  lastSuccessSyncTimeCache.set(vaultRandomID, val ?? null);
+  cache.set(vaultRandomID, val ?? null);
   return val;
 };
 
@@ -543,7 +734,7 @@ export const upsertLastFailedSyncTimeByVault = async (
   vaultRandomID: string,
   millis: number
 ) => {
-  lastFailedSyncTimeCache.set(vaultRandomID, millis);
+  getSyncTimeCache(db).failed.set(vaultRandomID, millis);
   await db.simpleKVForMiscTbl.setItem(
     `${vaultRandomID}-lastFailedSyncMillis`,
     millis
@@ -554,13 +745,14 @@ export const getLastFailedSyncTimeByVault = async (
   db: InternalDBs,
   vaultRandomID: string
 ) => {
-  if (lastFailedSyncTimeCache.has(vaultRandomID)) {
-    return lastFailedSyncTimeCache.get(vaultRandomID);
+  const cache = getSyncTimeCache(db).failed;
+  if (cache.has(vaultRandomID)) {
+    return cache.get(vaultRandomID);
   }
   const val = (await db.simpleKVForMiscTbl.getItem(
     `${vaultRandomID}-lastFailedSyncMillis`
   )) as number | null | undefined;
-  lastFailedSyncTimeCache.set(vaultRandomID, val ?? null);
+  cache.set(vaultRandomID, val ?? null);
   return val;
 };
 

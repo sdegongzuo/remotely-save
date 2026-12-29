@@ -17,14 +17,7 @@ import { codeVerifier2CodeChallenge } from "./oauth2";
 const site = PRO_WEBSITE;
 console.debug(`remotelysave official website: ${site}`);
 
-export const DEFAULT_PRO_CONFIG: ProConfig = {
-  accessToken: "",
-  accessTokenExpiresInMs: 0,
-  accessTokenExpiresAtTimeMs: 0,
-  refreshToken: "",
-  enabledProFeatures: [],
-  email: "",
-};
+export { DEFAULT_PRO_CONFIG } from "../../src/defaultConfigs";
 
 export const generateAuthUrlAndCodeVerifierChallenge = async (
   hasCallback: boolean

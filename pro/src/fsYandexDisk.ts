@@ -16,14 +16,7 @@ import {
   YandexApi,
 } from "./yandexApi";
 
-export const DEFAULT_YANDEXDISK_CONFIG: YandexDiskConfig = {
-  accessToken: "",
-  accessTokenExpiresInMs: 0,
-  accessTokenExpiresAtTimeMs: 0,
-  refreshToken: "",
-  scope: "",
-  kind: "yandexdisk",
-};
+export { DEFAULT_YANDEXDISK_CONFIG } from "../../src/defaultConfigs";
 
 /**
  * https://yandex.com/dev/id/doc/en/codes/code-url#code

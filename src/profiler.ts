@@ -1,6 +1,9 @@
-import type { ProfilerConfig, SUPPORTED_SERVICES_TYPE } from "./baseTypes";
+import type { SUPPORTED_SERVICES_TYPE } from "./baseTypes";
+import { DEFAULT_PROFILER_CONFIG } from "./defaultConfigs";
 import { type InternalDBs, insertProfilerResultByVault } from "./localdb";
 import { roughSizeOfObject, unixTimeToStr } from "./misc";
+
+export { DEFAULT_PROFILER_CONFIG };
 
 interface BreakPoint {
   label: string;
@@ -8,12 +11,6 @@ interface BreakPoint {
   indent: number;
   size?: number;
 }
-
-export const DEFAULT_PROFILER_CONFIG: ProfilerConfig = {
-  enable: false,
-  enablePrinting: false,
-  recordSize: false,
-};
 
 export class Profiler {
   startTime: number;

@@ -6,7 +6,7 @@ import { DEFAULT_CONTENT_TYPE, type Entity, type S3Config } from "./baseTypes";
 import { DEFAULT_S3_CONFIG } from "./defaultConfigs";
 import { FakeFs, type RmBatchResult } from "./fsAll";
 import { lookupContentType } from "./mimeTypes";
-import { getFolderLevels } from "./misc";
+import { getFolderLevels, normalizeEtag } from "./misc";
 import {
   MULTIPART_THRESHOLD_BYTES,
   NativeS3Client,
@@ -17,7 +17,7 @@ import {
   type S3PutObjectOptions,
 } from "./s3Client";
 
-export { DEFAULT_S3_CONFIG };
+export { DEFAULT_S3_CONFIG, normalizeEtag };
 
 export const simpleTransRemotePrefix = (x: string) => {
   if (x === undefined) {
@@ -35,16 +35,6 @@ export const simpleTransRemotePrefix = (x: string) => {
   }
   return y;
 };
-
-export function normalizeEtag(etag: string | undefined): string {
-  if (!etag) {
-    return "";
-  }
-  return etag
-    .trim()
-    .replace(/^W\//i, "")
-    .replace(/^"+|"+$/g, "");
-}
 
 const getLocalNoPrefixPath = (
   fileOrFolderPathWithRemotePrefix: string,
@@ -639,11 +629,9 @@ export class FakeFsS3 extends FakeFs {
         deleted.push(key);
         continue;
       }
-      // If generateFolderObject is false and key is a folder not in cache, skip blind remote delete
-      if (key.endsWith("/") && !(this.s3Config.generateFolderObject ?? false)) {
-        deleted.push(key);
-        continue;
-      }
+      // Note: Do NOT blindly skip trailing-'/' keys absent from synthFoldersCache,
+      // because real folder objects created under a previous generateFolderObject=true
+      // setting must still be deleted on S3 (NoSuchKey on folders is ignored below).
       const remoteKey = getRemoteWithPrefixPath(key, remotePrefix);
       remoteKeysToDelete.push(remoteKey);
       remoteToLocal.set(remoteKey, key);

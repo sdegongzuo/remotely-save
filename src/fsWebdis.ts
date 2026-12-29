@@ -6,12 +6,7 @@ import {
 } from "./baseTypes";
 import { FakeFs } from "./fsAll";
 
-export const DEFAULT_WEBDIS_CONFIG: WebdisConfig = {
-  address: "",
-  username: "",
-  password: "",
-  remoteBaseDir: "",
-};
+export { DEFAULT_WEBDIS_CONFIG } from "./defaultConfigs";
 
 const getWebdisPath = (fileOrFolderPath: string, remoteBaseDir: string) => {
   let key = fileOrFolderPath;

@@ -196,6 +196,8 @@
   "settings_s3_generatefolderobject_desc": "S3 不存在“真正”的文件夹。如果您设置了“生成”（或用了旧版本），那么插件会上传 0 字节的以“/”结尾的 Object 来代表文件夹。新版本插件会默认跳过生成这种文件夹 Object。",
   "settings_s3_generatefolderobject_notgenerate": "不生成（默认）",
   "settings_s3_generatefolderobject_generate": "生成",
+  "settings_s3_enableconditionalput": "条件写入保护（乐观锁）",
+  "settings_s3_enableconditionalput_desc": "上传 S3 时附带 If-Match / If-None-Match 条件头（支持 AWS S3、Cloudflare R2、MinIO），避免多端并发修改时静默覆盖远端文件。",
   "settings_s3_connect_succ": "很好！可以访问到对应存储桶。",
   "settings_s3_connect_fail": "无法访问到对应存储桶。",
   "settings_dropbox": "Dropbox 设置",

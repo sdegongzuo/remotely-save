@@ -14,14 +14,7 @@ import {
   type PCloudConfig,
 } from "./baseTypesPro";
 
-export const DEFAULT_PCLOUD_CONFIG: PCloudConfig = {
-  accessToken: "",
-  hostname: "eapi.pcloud.com",
-  locationid: 2,
-  credentialsShouldBeDeletedAtTimeMs: 0,
-  emptyFile: "skip",
-  kind: "pcloud",
-};
+export { DEFAULT_PCLOUD_CONFIG } from "../../src/defaultConfigs";
 
 export interface AuthAllowFirstRes {
   code: string;

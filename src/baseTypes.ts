@@ -68,6 +68,23 @@ export interface S3Config {
   enableConditionalPut?: boolean;
 
   /**
+   * Sign HTTPS PUT / UploadPart payloads with UNSIGNED-PAYLOAD to avoid WebCrypto SHA-256 CPU overhead.
+   * Automatically falls back to standard SHA-256 if the gateway rejects it.
+   */
+  enableUnsignedPayload?: boolean;
+
+  /**
+   * S3 sync engine mode: "turbo" uses per-device gzipped ring-buffer journals (O(1)/O(Δ));
+   * "compat" uses standard full-bucket ListObjectsV2 scanning.
+   */
+  syncEngineMode?: "compat" | "turbo";
+
+  /**
+   * Enable seamless event-driven background sync (focus / visibilitychange / online / debounced save).
+   */
+  seamlessBackgroundSync?: boolean;
+
+  /**
    * @deprecated
    */
   bypassCorsLocally?: boolean;
