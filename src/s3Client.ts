@@ -178,6 +178,12 @@ export interface S3HeadObjectResult {
   metadata: Record<string, string>;
 }
 
+export interface S3CopyObjectResult {
+  status: number;
+  etag?: string;
+  lastModified: Date;
+}
+
 export interface S3PutObjectOptions {
   contentType?: string;
   metadata?: Record<string, string>;
@@ -573,6 +579,22 @@ export function parseCompleteMultipartUploadXml(xml: string): {
   };
 }
 
+export function parseCopyObjectXml(xml: string): {
+  etag?: string;
+  lastModified?: Date;
+} {
+  const etag = extractFirstTagText(xml, "ETag");
+  const lastModStr = extractFirstTagText(xml, "LastModified");
+  const lastModified = lastModStr ? new Date(lastModStr) : undefined;
+  return {
+    etag,
+    lastModified:
+      lastModified && !Number.isNaN(lastModified.valueOf())
+        ? lastModified
+        : undefined,
+  };
+}
+
 export function parseDeleteObjectsXml(xml: string): S3DeleteObjectsResult {
   const deleted: string[] = [];
   for (const block of extractAllBlocks(xml, "Deleted")) {
@@ -777,6 +799,12 @@ function createDefaultTransport(bypassCorsLocally: boolean): S3TransportFn {
   };
 }
 
+const unsignedPayloadRejectedTargets = new Set<string>();
+
+export function clearUnsignedPayloadRejectionCache(): void {
+  unsignedPayloadRejectedTargets.clear();
+}
+
 export class NativeS3Client {
   readonly config: S3Config;
   readonly preset: S3ProviderPreset;
@@ -790,10 +818,16 @@ export class NativeS3Client {
   readonly randomFn: () => number;
 
   clockOffsetMs = 0;
+  unsignedPayloadRejected = false;
+  private readonly unsignedTargetKey: string;
   private signingKeyCache?: { cacheKey: string; keyBytes: ArrayBuffer };
 
   constructor(config: S3Config, options: NativeS3ClientOptions = {}) {
     this.config = config;
+    this.unsignedTargetKey = `${config.s3Endpoint}|${config.s3BucketName}`;
+    this.unsignedPayloadRejected = unsignedPayloadRejectedTargets.has(
+      this.unsignedTargetKey
+    );
     this.preset = detectS3ProviderPreset(config.s3Endpoint);
     this.transport =
       options.transport ??
@@ -833,6 +867,25 @@ export class NativeS3Client {
     return kSigning;
   }
 
+  private _shouldUseUnsignedPayload(
+    method: string,
+    requestUrl: string,
+    body: ArrayBuffer | string | undefined,
+    forceSha256 = false
+  ): boolean {
+    if (
+      forceSha256 ||
+      this.unsignedPayloadRejected ||
+      this.config.enableUnsignedPayload === false
+    ) {
+      return false;
+    }
+    if (method.toUpperCase() !== "PUT" || body === undefined) {
+      return false;
+    }
+    return requestUrl.toLowerCase().startsWith("https://");
+  }
+
   async signRequest(params: {
     method: string;
     objectKey: string;
@@ -840,11 +893,13 @@ export class NativeS3Client {
     headers?: Record<string, string>;
     body?: ArrayBuffer | string;
     nowMs?: number;
+    forceSha256?: boolean;
   }): Promise<
     S3TransportRequest & {
       signedHeaders: string;
       authorization: string;
       canonicalRequest: string;
+      usedUnsignedPayload: boolean;
     }
   > {
     const target = buildS3Target(this.config, params.objectKey, params.query);
@@ -852,8 +907,15 @@ export class NativeS3Client {
     const effectiveNow = (params.nowMs ?? this.nowFn()) + this.clockOffsetMs;
     const { amzDate, dateStamp } = formatAmzDate(new Date(effectiveNow));
 
-    const payloadHash =
-      params.body === undefined
+    const usedUnsignedPayload = this._shouldUseUnsignedPayload(
+      params.method,
+      target.requestUrl,
+      params.body,
+      params.forceSha256 ?? false
+    );
+    const payloadHash = usedUnsignedPayload
+      ? "UNSIGNED-PAYLOAD"
+      : params.body === undefined
         ? EMPTY_SHA256_HEX
         : await sha256Hex(params.body);
 
@@ -929,6 +991,7 @@ export class NativeS3Client {
       signedHeaders,
       authorization,
       canonicalRequest,
+      usedUnsignedPayload,
     };
   }
 
@@ -1016,12 +1079,14 @@ export class NativeS3Client {
     timeoutMs?: number;
     abortSignal?: AbortSignal;
     isTransfer?: boolean;
+    allowNotModified?: boolean;
   }): Promise<S3TransportResponse> {
     const timeoutMs =
       params.timeoutMs ??
       (params.isTransfer ? this.transferTimeoutMs : this.metadataTimeoutMs);
 
     let skewRetried = false;
+    let unsignedFallbackRetried = false;
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
@@ -1037,6 +1102,7 @@ export class NativeS3Client {
         query: params.query,
         headers: params.headers,
         body: params.body,
+        forceSha256: unsignedFallbackRetried,
       });
 
       let rsp: S3TransportResponse;
@@ -1066,7 +1132,10 @@ export class NativeS3Client {
       const headers = normalizeHeadersLower(rsp.headers);
       const clockUpdated = this._updateClockOffsetFromHeaders(headers);
 
-      if (rsp.status >= 200 && rsp.status < 300) {
+      if (
+        (rsp.status >= 200 && rsp.status < 300) ||
+        (params.allowNotModified && rsp.status === 304)
+      ) {
         return {
           ...rsp,
           headers,
@@ -1090,6 +1159,25 @@ export class NativeS3Client {
       ) {
         skewRetried = true;
         attempt -= 1; // Don't consume a normal retry budget slot
+        continue;
+      }
+
+      // Auto-fallback from UNSIGNED-PAYLOAD if a gateway rejects it, and cache downgrade state
+      if (
+        signedReq.usedUnsignedPayload &&
+        !unsignedFallbackRetried &&
+        (rsp.status === 400 || rsp.status === 403 || rsp.status === 501) &&
+        (parsedErr.code === "InvalidPayload" ||
+          parsedErr.code === "XAmzContentSHA256Mismatch" ||
+          parsedErr.code === "SignatureDoesNotMatch" ||
+          parsedErr.code === "InvalidArgument" ||
+          bodyText.includes("UNSIGNED-PAYLOAD") ||
+          bodyText.includes("x-amz-content-sha256"))
+      ) {
+        this.unsignedPayloadRejected = true;
+        unsignedPayloadRejectedTargets.add(this.unsignedTargetKey);
+        unsignedFallbackRetried = true;
+        attempt -= 1;
         continue;
       }
 
@@ -1206,18 +1294,105 @@ export class NativeS3Client {
 
   async getObject(
     key: string,
-    abortSignal?: AbortSignal
-  ): Promise<{ body: ArrayBuffer; etag?: string; status: number }> {
+    abortSignal?: AbortSignal,
+    options?: { ifNoneMatch?: string }
+  ): Promise<{
+    body: ArrayBuffer;
+    etag?: string;
+    status: number;
+    notModified?: boolean;
+  }> {
+    const headers: Record<string, string> = {};
+    if (options?.ifNoneMatch) {
+      headers["if-none-match"] = options.ifNoneMatch;
+    }
     const rsp = await this.sendRequest({
       method: "GET",
       objectKey: key,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
       abortSignal,
       isTransfer: true,
+      allowNotModified: Boolean(options?.ifNoneMatch),
     });
+    if (rsp.status === 304) {
+      return {
+        body: new ArrayBuffer(0),
+        etag: rsp.headers["etag"] ?? options?.ifNoneMatch,
+        status: 304,
+        notModified: true,
+      };
+    }
     return {
       body: rsp.arrayBuffer,
       etag: rsp.headers["etag"],
       status: rsp.status,
+    };
+  }
+
+  /**
+   * Server-side zero-egress object copy (same bucket).
+   * Properly RFC 3986 percent-encodes Unicode, spaces, and reserved chars in x-amz-copy-source.
+   */
+  async copyObject(
+    srcKey: string,
+    dstKey: string,
+    options: {
+      metadata?: Record<string, string>;
+      metadataDirective?: "COPY" | "REPLACE";
+      contentType?: string;
+      abortSignal?: AbortSignal;
+    } = {}
+  ): Promise<S3CopyObjectResult> {
+    const copySource = `/${encodeSigV4Component(this.config.s3BucketName)}${encodeS3UriPath(srcKey)}`;
+    const directive =
+      options.metadataDirective ?? (options.metadata ? "REPLACE" : "COPY");
+    const headers: Record<string, string> = {
+      "x-amz-copy-source": copySource,
+      "x-amz-metadata-directive": directive,
+    };
+    if (directive === "REPLACE") {
+      if (options.contentType) {
+        headers["content-type"] = options.contentType;
+      }
+      if (options.metadata) {
+        for (const mk of Object.keys(options.metadata)) {
+          headers[`x-amz-meta-${mk.toLowerCase()}`] = options.metadata[mk];
+        }
+      }
+    }
+
+    const rsp = await this.sendRequest({
+      method: "PUT",
+      objectKey: dstKey,
+      headers,
+      abortSignal: options.abortSignal,
+      isTransfer: false,
+    });
+
+    const respXml = rsp.text ?? textDecoder.decode(rsp.arrayBuffer);
+    const copyErr = parseS3ErrorXml(respXml);
+    if (copyErr.code) {
+      throw new S3HttpError(
+        `S3 CopyObject failed (${copyErr.code}): ${copyErr.message || respXml.slice(0, 200)}`,
+        500,
+        rsp.headers,
+        copyErr.code,
+        respXml
+      );
+    }
+
+    const parsed = parseCopyObjectXml(respXml);
+    const dateMs = rsp.headers["date"]
+      ? Date.parse(rsp.headers["date"])
+      : this.nowFn() + this.clockOffsetMs;
+    const lastModified =
+      parsed.lastModified ??
+      new Date(Number.isNaN(dateMs) ? this.nowFn() : dateMs);
+
+    return {
+      status: rsp.status,
+      etag: parsed.etag ?? rsp.headers["etag"],
+      lastModified,
     };
   }
 

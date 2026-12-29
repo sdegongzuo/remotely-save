@@ -12,14 +12,15 @@ import type {
   SyncTriggerSourceType,
 } from "../../src/baseTypes";
 import { copyFile, copyFileOrFolder, copyFolder } from "../../src/copyLogic";
+import type { SyncEchoFilter } from "../../src/dirtyTracker";
 import type { FakeFs, WriteFileConditionOptions } from "../../src/fsAll";
 import type { FakeFsEncrypt } from "../../src/fsEncrypt";
 import {
   type InternalDBs,
-  clearPrevSyncRecordByVaultAndProfile,
+  type PrevSyncBatchMutation,
+  commitPrevSyncBatchByVaultAndProfile,
   getAllPrevSyncRecordsByVaultAndProfile,
   insertSyncPlanRecordByVault,
-  upsertPrevSyncRecordByVaultAndProfile,
 } from "../../src/localdb";
 import {
   DEFAULT_FILE_NAME_FOR_METADATAONREMOTE,
@@ -39,6 +40,7 @@ import {
 } from "../../src/misc";
 import type { Profiler } from "../../src/profiler";
 import { S3HttpError } from "../../src/s3Client";
+import type { JournalEntry } from "../../src/s3Journal";
 import { checkProRunnableAndFixInplace } from "./account";
 import { isMergable, mergeFile, tryDuplicateFile } from "./conflictLogic";
 import {
@@ -46,54 +48,46 @@ import {
   getFileContentHistoryByVaultAndProfile,
   upsertFileContentHistoryByVaultAndProfile,
 } from "./localdb";
+import {
+  type TurboSyncOptions,
+  assertProtectModifyPercentage,
+  isS3LikeRemoteFs,
+  seedTurboJournalAfterFullScan,
+  tryTurboSyncS3,
+} from "./s3TurboSync";
 
 const copyEntityAndFixTimeFormat = (
   src: Entity,
   serviceType: SUPPORTED_SERVICES_TYPE
-) => {
-  const result = Object.assign({}, src);
+): Entity => {
+  const result: Entity = { ...src };
+  const roundToSec = serviceType === "s3" || serviceType === "dropbox";
   if (result.mtimeCli !== undefined) {
     if (result.mtimeCli === 0) {
       result.mtimeCli = undefined;
-    } else {
-      if (serviceType === "s3" || serviceType === "dropbox") {
-        // round to second instead of millisecond
-        result.mtimeCli = Math.floor(result.mtimeCli / 1000.0) * 1000;
-      }
-      result.mtimeCliFmt = unixTimeToStr(result.mtimeCli);
+    } else if (roundToSec) {
+      result.mtimeCli = Math.floor(result.mtimeCli / 1000.0) * 1000;
     }
   }
   if (result.ctimeCli !== undefined) {
     if (result.ctimeCli === 0) {
       result.ctimeCli = undefined;
-    } else {
-      if (serviceType === "s3" || serviceType === "dropbox") {
-        // round to second instead of millisecond
-        result.ctimeCli = Math.floor(result.ctimeCli / 1000.0) * 1000;
-      }
-      result.ctimeCliFmt = unixTimeToStr(result.ctimeCli);
+    } else if (roundToSec) {
+      result.ctimeCli = Math.floor(result.ctimeCli / 1000.0) * 1000;
     }
   }
   if (result.mtimeSvr !== undefined) {
     if (result.mtimeSvr === 0) {
       result.mtimeSvr = undefined;
-    } else {
-      if (serviceType === "s3" || serviceType === "dropbox") {
-        // round to second instead of millisecond
-        result.mtimeSvr = Math.floor(result.mtimeSvr / 1000.0) * 1000;
-      }
-      result.mtimeSvrFmt = unixTimeToStr(result.mtimeSvr);
+    } else if (roundToSec) {
+      result.mtimeSvr = Math.floor(result.mtimeSvr / 1000.0) * 1000;
     }
   }
   if (result.prevSyncTime !== undefined) {
     if (result.prevSyncTime === 0) {
       result.prevSyncTime = undefined;
-    } else {
-      if (serviceType === "s3" || serviceType === "dropbox") {
-        // round to second instead of millisecond
-        result.prevSyncTime = Math.floor(result.prevSyncTime / 1000.0) * 1000;
-      }
-      result.prevSyncTimeFmt = unixTimeToStr(result.prevSyncTime);
+    } else if (roundToSec) {
+      result.prevSyncTime = Math.floor(result.prevSyncTime / 1000.0) * 1000;
     }
   }
 
@@ -1468,7 +1462,9 @@ const dispatchOperationToActualV3 = async (
   fsEncrypt: FakeFsEncrypt,
   db: InternalDBs,
   conflictAction: ConflictActionType,
-  enableConditionalPut = false
+  prevSyncBatch: PrevSyncBatchMutation,
+  enableConditionalPut = false,
+  remoteMutationsOut?: Omit<JournalEntry, "seq">[]
 ) => {
   // console.debug(
   //   `inside dispatchOperationToActualV3, key=${key}, r=${JSON.stringify(
@@ -1478,12 +1474,7 @@ const dispatchOperationToActualV3 = async (
   //   )}`
   // );
   if (r.decision === "only_history") {
-    await clearPrevSyncRecordByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID,
-      key
-    );
+    prevSyncBatch.deletes.push(key);
     if (conflictAction === "smart_conflict") {
       await clearFileContentHistoryByVaultAndProfile(
         db,
@@ -1518,15 +1509,10 @@ const dispatchOperationToActualV3 = async (
         r.remote?.etag !== undefined &&
         r.remote.etag !== ""
       ) {
-        await upsertPrevSyncRecordByVaultAndProfile(
-          db,
-          vaultRandomID,
-          profileID,
-          {
-            ...r.prevSync,
-            etag: r.remote.etag,
-          }
-        );
+        prevSyncBatch.upserts.push({
+          ...r.prevSync,
+          etag: r.remote.etag,
+        });
       }
 
       // but we might need to update content, because it's a new feature
@@ -1558,12 +1544,7 @@ const dispatchOperationToActualV3 = async (
         entity = fullfillMTimeOfRemoteEntityInplace(entity, r.local?.mtimeCli);
 
         if (entity !== undefined) {
-          await upsertPrevSyncRecordByVaultAndProfile(
-            db,
-            vaultRandomID,
-            profileID,
-            entity
-          );
+          prevSyncBatch.upserts.push(entity);
           if (conflictAction === "smart_conflict") {
             if (isMergable(entity)) {
               await upsertFileContentHistoryByVaultAndProfile(
@@ -1585,19 +1566,24 @@ const dispatchOperationToActualV3 = async (
     r.decision === "conflict_created_then_keep_local" ||
     r.decision === "conflict_modified_then_keep_local"
   ) {
-    // console.debug(`before upload in sync, r=${JSON.stringify(r, null, 2)}`);
-    const localStat = await fsLocal.stat(r.key);
+    // P1: Reuse r.local stat from walk when mtimeCli is present to avoid redundant stat().
+    const localStat =
+      r.local?.mtimeCli !== undefined ? r.local : await fsLocal.stat(r.key);
     const mtimeCli = localStat.mtimeCli!;
-    let writeOptions: WriteFileConditionOptions | undefined;
+    const writeOptions: WriteFileConditionOptions = {};
+    if (conflictAction !== "smart_conflict" && !r.key.endsWith("/")) {
+      // Safe to transfer content buffer zero-copy into RClone worker when not saved to history
+      writeOptions.transferContent = true;
+    }
     if (enableConditionalPut && !r.key.endsWith("/")) {
       if (
         r.decision === "local_is_modified_then_push" &&
         r.remote?.etag !== undefined &&
         r.remote.etag !== ""
       ) {
-        writeOptions = { ifMatch: r.remote.etag };
+        writeOptions.ifMatch = r.remote.etag;
       } else if (r.decision === "local_is_created_then_push") {
-        writeOptions = { ifNoneMatch: "*" };
+        writeOptions.ifNoneMatch = "*";
       }
     }
 
@@ -1609,7 +1595,7 @@ const dispatchOperationToActualV3 = async (
         fsLocal,
         fsEncrypt,
         localStat,
-        writeOptions
+        Object.keys(writeOptions).length > 0 ? writeOptions : undefined
       );
       entity = res.entity;
       content = res.content;
@@ -1617,12 +1603,7 @@ const dispatchOperationToActualV3 = async (
       // S9: Conditional PUT returned 412 Precondition Failed -> remote changed concurrently!
       if (err instanceof S3HttpError && err.status === 412) {
         if (conflictAction === "smart_conflict") {
-          await clearPrevSyncRecordByVaultAndProfile(
-            db,
-            vaultRandomID,
-            profileID,
-            r.key
-          );
+          prevSyncBatch.deletes.push(r.key);
           await tryDuplicateFile(
             r.key,
             fsLocal,
@@ -1630,22 +1611,22 @@ const dispatchOperationToActualV3 = async (
             async (upload) => {
               if (upload !== undefined) {
                 fullfillMTimeOfRemoteEntityInplace(upload, mtimeCli);
-                await upsertPrevSyncRecordByVaultAndProfile(
-                  db,
-                  vaultRandomID,
-                  profileID,
-                  upload
-                );
+                prevSyncBatch.upserts.push(upload);
+                remoteMutationsOut?.push({
+                  op: "put",
+                  key: upload.key!,
+                  keyRaw: upload.keyRaw,
+                  size: upload.size ?? 0,
+                  sizeEnc: upload.sizeEnc ?? upload.sizeRaw ?? 0,
+                  mtimeCli: upload.mtimeCli ?? Date.now(),
+                  mtimeSvr: upload.mtimeSvr ?? Date.now(),
+                  etag: upload.etag,
+                });
               }
             },
             async (download) => {
               if (download !== undefined) {
-                await upsertPrevSyncRecordByVaultAndProfile(
-                  db,
-                  vaultRandomID,
-                  profileID,
-                  download
-                );
+                prevSyncBatch.upserts.push(download);
               }
             }
           );
@@ -1659,13 +1640,17 @@ const dispatchOperationToActualV3 = async (
     }
     // TODO: abstract away the dirty hack
     fullfillMTimeOfRemoteEntityInplace(entity, mtimeCli);
-    // console.debug(`after fullfill, entity=${JSON.stringify(entity,null,2)}`)
-    await upsertPrevSyncRecordByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID,
-      entity
-    );
+    prevSyncBatch.upserts.push(entity);
+    remoteMutationsOut?.push({
+      op: r.key.endsWith("/") ? "mkdir" : "put",
+      key: entity.key ?? r.key,
+      keyRaw: entity.keyRaw,
+      size: entity.size ?? content?.byteLength ?? 0,
+      sizeEnc: entity.sizeEnc ?? entity.sizeRaw ?? 0,
+      mtimeCli: entity.mtimeCli ?? Date.now(),
+      mtimeSvr: entity.mtimeSvr ?? Date.now(),
+      etag: entity.etag,
+    });
     if (conflictAction === "smart_conflict") {
       if (isMergable(entity)) {
         await upsertFileContentHistoryByVaultAndProfile(
@@ -1698,12 +1683,7 @@ const dispatchOperationToActualV3 = async (
       e1 = entity;
       c1 = content;
     }
-    await upsertPrevSyncRecordByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID,
-      r.remote!
-    );
+    prevSyncBatch.upserts.push(r.remote!);
     if (conflictAction === "smart_conflict") {
       if (isMergable(r.remote!)) {
         await upsertFileContentHistoryByVaultAndProfile(
@@ -1718,12 +1698,16 @@ const dispatchOperationToActualV3 = async (
   } else if (r.decision === "local_is_deleted_thus_also_delete_remote") {
     // local is deleted, we need to delete remote now
     await fsEncrypt.rm(r.key);
-    await clearPrevSyncRecordByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID,
-      r.key
-    );
+    prevSyncBatch.deletes.push(r.key);
+    remoteMutationsOut?.push({
+      op: r.key.endsWith("/") ? "rmdir" : "del",
+      key: r.key,
+      keyRaw: fsEncrypt.cacheMapOrigToEnc[r.key] ?? r.remote?.keyRaw ?? r.key,
+      size: 0,
+      sizeEnc: 0,
+      mtimeCli: Date.now(),
+      mtimeSvr: Date.now(),
+    });
     if (conflictAction === "smart_conflict") {
       if (isMergable(r.remote!)) {
         await clearFileContentHistoryByVaultAndProfile(
@@ -1737,12 +1721,7 @@ const dispatchOperationToActualV3 = async (
   } else if (r.decision === "remote_is_deleted_thus_also_delete_local") {
     // remote is deleted, we need to delete local now
     await fsLocal.rm(r.key);
-    await clearPrevSyncRecordByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID,
-      r.key
-    );
+    prevSyncBatch.deletes.push(r.key);
     if (conflictAction === "smart_conflict") {
       if (isMergable(r.local!)) {
         await clearFileContentHistoryByVaultAndProfile(
@@ -1765,20 +1744,23 @@ const dispatchOperationToActualV3 = async (
         profileID,
         r.local!
       );
-      // console.debug(`we get origContent:`)
-      // console.debug(origContent)
       const { entity, content } = await mergeFile(
         r.key,
         fsLocal,
         fsEncrypt,
         origContent
       );
-      await upsertPrevSyncRecordByVaultAndProfile(
-        db,
-        vaultRandomID,
-        profileID,
-        entity
-      );
+      prevSyncBatch.upserts.push(entity);
+      remoteMutationsOut?.push({
+        op: "put",
+        key: entity.key ?? r.key,
+        keyRaw: entity.keyRaw,
+        size: content.byteLength,
+        sizeEnc: entity.sizeEnc ?? entity.sizeRaw ?? 0,
+        mtimeCli: entity.mtimeCli ?? Date.now(),
+        mtimeSvr: entity.mtimeSvr ?? Date.now(),
+        etag: entity.etag,
+      });
       await upsertFileContentHistoryByVaultAndProfile(
         db,
         vaultRandomID,
@@ -1788,37 +1770,33 @@ const dispatchOperationToActualV3 = async (
       );
     } else {
       // duplicate the files
-      await clearPrevSyncRecordByVaultAndProfile(
-        db,
-        vaultRandomID,
-        profileID,
-        r.key
-      );
-      const mtimeCli = (await fsLocal.stat(r.key)).mtimeCli!;
+      prevSyncBatch.deletes.push(r.key);
+      const mtimeCli = (
+        r.local?.mtimeCli !== undefined ? r.local : await fsLocal.stat(r.key)
+      ).mtimeCli!;
       await tryDuplicateFile(
         r.key,
         fsLocal,
         fsEncrypt,
         async (upload) => {
           if (upload !== undefined) {
-            // TODO: abstract away the dirty hack
             fullfillMTimeOfRemoteEntityInplace(upload, mtimeCli);
-            await upsertPrevSyncRecordByVaultAndProfile(
-              db,
-              vaultRandomID,
-              profileID,
-              upload
-            );
+            prevSyncBatch.upserts.push(upload);
+            remoteMutationsOut?.push({
+              op: "put",
+              key: upload.key!,
+              keyRaw: upload.keyRaw,
+              size: upload.size ?? 0,
+              sizeEnc: upload.sizeEnc ?? upload.sizeRaw ?? 0,
+              mtimeCli: upload.mtimeCli ?? Date.now(),
+              mtimeSvr: upload.mtimeSvr ?? Date.now(),
+              etag: upload.etag,
+            });
           }
         },
         async (download) => {
           if (download !== undefined) {
-            await upsertPrevSyncRecordByVaultAndProfile(
-              db,
-              vaultRandomID,
-              profileID,
-              download
-            );
+            prevSyncBatch.upserts.push(download);
           }
         }
       );
@@ -1826,12 +1804,17 @@ const dispatchOperationToActualV3 = async (
   } else if (r.decision === "folder_to_be_created") {
     await fsLocal.mkdir(r.key);
     const { entity } = await copyFolder(r.key, fsLocal, fsEncrypt);
-    await upsertPrevSyncRecordByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID,
-      entity
-    );
+    prevSyncBatch.upserts.push(entity);
+    remoteMutationsOut?.push({
+      op: "mkdir",
+      key: entity.key ?? r.key,
+      keyRaw: entity.keyRaw,
+      size: 0,
+      sizeEnc: 0,
+      mtimeCli: entity.mtimeCli ?? Date.now(),
+      mtimeSvr: entity.mtimeSvr ?? Date.now(),
+      etag: entity.etag,
+    });
     // no need to record file content for folder here
   } else if (
     r.decision === "folder_to_be_deleted_on_both" ||
@@ -1849,18 +1832,148 @@ const dispatchOperationToActualV3 = async (
       r.decision === "folder_to_be_deleted_on_remote"
     ) {
       await fsEncrypt.rm(r.key);
+      remoteMutationsOut?.push({
+        op: "rmdir",
+        key: r.key,
+        keyRaw: fsEncrypt.cacheMapOrigToEnc[r.key] ?? r.remote?.keyRaw ?? r.key,
+        size: 0,
+        sizeEnc: 0,
+        mtimeCli: Date.now(),
+        mtimeSvr: Date.now(),
+      });
     }
-    await clearPrevSyncRecordByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID,
-      r.key
-    );
+    prevSyncBatch.deletes.push(r.key);
     // no need to record file content for folder here
   } else {
     throw Error(`don't know how to dispatch decision: ${JSON.stringify(r)}`);
   }
 };
+
+export const DUAL_LANE_SMALL_FILE_BYTES = 256 * 1024;
+export const DUAL_LANE_SMALL_CONCURRENCY = 16;
+export const DUAL_LANE_LARGE_CONCURRENCY = 2;
+
+export async function runDualLaneQueue<T>(
+  items: T[],
+  getSize: (item: T) => number,
+  worker: (item: T) => Promise<void>,
+  options?: {
+    smallThresholdBytes?: number;
+    smallConcurrency?: number;
+    largeConcurrency?: number;
+    maxErrors?: number;
+  }
+): Promise<Error[]> {
+  const threshold = options?.smallThresholdBytes ?? DUAL_LANE_SMALL_FILE_BYTES;
+  const smallConcurrency = Math.max(
+    1,
+    options?.smallConcurrency ?? DUAL_LANE_SMALL_CONCURRENCY
+  );
+  const largeConcurrency = Math.max(
+    1,
+    options?.largeConcurrency ?? DUAL_LANE_LARGE_CONCURRENCY
+  );
+  const maxErrors = options?.maxErrors ?? 3;
+
+  const smallItems: T[] = [];
+  const largeItems: T[] = [];
+  for (const item of items) {
+    if (getSize(item) >= threshold) {
+      largeItems.push(item);
+    } else {
+      smallItems.push(item);
+    }
+  }
+  // Shortest-job-first inside each lane for fastest note convergence
+  smallItems.sort((a, b) => getSize(a) - getSize(b));
+  largeItems.sort((a, b) => getSize(a) - getSize(b));
+
+  const errors: Error[] = [];
+  let aborted = false;
+
+  const runLane = async (laneItems: T[], concurrency: number) => {
+    if (laneItems.length === 0) {
+      return;
+    }
+    const queue = new PQueue({ concurrency, autoStart: true });
+    for (const item of laneItems) {
+      if (aborted) {
+        break;
+      }
+      queue
+        .add(async () => {
+          if (aborted) {
+            return;
+          }
+          await worker(item);
+        })
+        .catch((e: any) => {
+          errors.push(e instanceof Error ? e : new Error(String(e)));
+          if (errors.length >= maxErrors) {
+            aborted = true;
+            queue.pause();
+            queue.clear();
+          }
+        });
+    }
+    await queue.onIdle();
+  };
+
+  await Promise.all([
+    runLane(smallItems, smallConcurrency),
+    runLane(largeItems, largeConcurrency),
+  ]);
+
+  if (aborted) {
+    errors.push(new Error("too many errors, stop the remaining tasks"));
+  }
+  return errors;
+}
+
+function wrapFsLocalWithEchoFilter(
+  fsLocal: FakeFs,
+  echoFilter?: SyncEchoFilter
+): FakeFs {
+  if (!echoFilter) {
+    return fsLocal;
+  }
+  return new Proxy(fsLocal, {
+    get(target, prop, receiver) {
+      if (prop === "writeFile") {
+        return async (
+          key: string,
+          content: ArrayBuffer,
+          mtime: number,
+          ctime: number,
+          options?: WriteFileConditionOptions
+        ) => {
+          echoFilter.expectWrite(key, mtime, content.byteLength);
+          return await target.writeFile(key, content, mtime, ctime, options);
+        };
+      }
+      if (prop === "mkdir") {
+        return async (key: string, mtime?: number, ctime?: number) => {
+          echoFilter.expectMkdir(key);
+          return await target.mkdir(key, mtime, ctime);
+        };
+      }
+      if (prop === "rm") {
+        return async (key: string) => {
+          echoFilter.expectDelete(key);
+          return await target.rm(key);
+        };
+      }
+      if (prop === "rename") {
+        return async (key1: string, key2: string) => {
+          echoFilter.expectRename(key1, key2);
+          return await target.rename(key1, key2);
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+}
 
 export const doActualSync = async (
   mixedEntityMappings: Record<string, MixedEntity>,
@@ -1876,8 +1989,11 @@ export const doActualSync = async (
   conflictAction: ConflictActionType,
   triggerSource: SyncTriggerSourceType,
   callbackSyncProcess?: any,
-  enableConditionalPut = false
+  enableConditionalPut = false,
+  remoteMutationsOut?: Omit<JournalEntry, "seq">[],
+  echoFilter?: SyncEchoFilter
 ) => {
+  const effectiveFsLocal = wrapFsLocalWithEchoFilter(fsLocal, echoFilter);
   profiler?.addIndent();
   profiler?.insert("doActualSync: enter");
   console.debug(`concurrency === ${concurrency}`);
@@ -1911,31 +2027,17 @@ export const doActualSync = async (
 
   console.debug(`protectModifyPercentage: ${protectModifyPercentage}`);
 
-  if (
-    protectModifyPercentage >= 0 &&
-    realModifyDeleteCount >= 0 &&
-    allFilesCount > 0
-  ) {
-    if (
-      protectModifyPercentage === 100 &&
-      realModifyDeleteCount === allFilesCount
-    ) {
-      // special treatment for 100%
-      // let it pass, we do nothing here
-    } else if (
-      realModifyDeleteCount * 100 >=
-      allFilesCount * protectModifyPercentage
-    ) {
-      const errorStr: string = getProtectModifyPercentageErrorStrFunc(
-        protectModifyPercentage,
-        realModifyDeleteCount,
-        allFilesCount
-      );
-
-      profiler?.insert("doActualSync: error branch");
-      profiler?.removeIndent();
-      throw Error(errorStr);
-    }
+  try {
+    assertProtectModifyPercentage(
+      allFilesCount,
+      realModifyDeleteCount,
+      protectModifyPercentage,
+      getProtectModifyPercentageErrorStrFunc
+    );
+  } catch (err) {
+    profiler?.insert("doActualSync: error branch");
+    profiler?.removeIndent();
+    throw err;
   }
 
   const nested = [
@@ -1950,6 +2052,8 @@ export const doActualSync = async (
     `3. delete files and folders from deepest to shadowest`,
     `4. upload or download files in parallel, with the desired concurrency=${concurrency}`,
   ];
+
+  const prevSyncBatch: PrevSyncBatchMutation = { upserts: [], deletes: [] };
 
   let realCounter = 0;
   for (let i = 0; i < nested.length; ++i) {
@@ -1992,11 +2096,9 @@ export const doActualSync = async (
 
         if (remoteBatchOps.length >= 2) {
           opsForQueue = remainingOps;
-          const batchByKey = new Map<string, MixedEntity>();
           const localDeletePromises: Promise<void>[] = [];
 
           for (const val of remoteBatchOps) {
-            batchByKey.set(val.key, val);
             await callbackSyncProcess?.(
               triggerSource,
               realCounter,
@@ -2010,7 +2112,7 @@ export const doActualSync = async (
             if (val.decision === "folder_to_be_deleted_on_both") {
               localDeletePromises.push(
                 queue.add(async () => {
-                  await fsLocal.rm(val.key);
+                  await effectiveFsLocal.rm(val.key);
                 })
               );
             }
@@ -2035,12 +2137,19 @@ export const doActualSync = async (
             if (failedKeys.has(val.key)) {
               continue;
             }
-            await clearPrevSyncRecordByVaultAndProfile(
-              db,
-              vaultRandomID,
-              profileID,
-              val.key
-            );
+            prevSyncBatch.deletes.push(val.key);
+            remoteMutationsOut?.push({
+              op: val.key.endsWith("/") ? "rmdir" : "del",
+              key: val.key,
+              keyRaw:
+                fsEncrypt.cacheMapOrigToEnc[val.key] ??
+                val.remote?.keyRaw ??
+                val.key,
+              size: 0,
+              sizeEnc: 0,
+              mtimeCli: Date.now(),
+              mtimeSvr: Date.now(),
+            });
             if (
               conflictAction === "smart_conflict" &&
               val.decision === "local_is_deleted_thus_also_delete_remote" &&
@@ -2058,56 +2167,108 @@ export const doActualSync = async (
         }
       }
 
-      for (let k = 0; k < opsForQueue.length; ++k) {
-        const val = opsForQueue[k];
-        const key = val.key;
-
-        const fn = async () => {
-          // console.debug(
-          //   `start syncing "${key}" with plan ${JSON.stringify(val)}`
-          // );
-
-          await callbackSyncProcess?.(
-            triggerSource,
-            realCounter,
-            realTotalCount,
-            key,
-            val.decision
-          );
-
-          if (val.change === undefined || val.change) {
-            realCounter += 1;
+      // M2: Use fixed dual-lane scheduler (small <256KB -> 16, large >=256KB -> 2) for uploads/downloads
+      if (i === 3 && opsForQueue.length > 0) {
+        const laneErrors = await runDualLaneQueue(
+          opsForQueue,
+          (val) => val.local?.sizeRaw ?? val.remote?.sizeRaw ?? 0,
+          async (val) => {
+            await callbackSyncProcess?.(
+              triggerSource,
+              realCounter,
+              realTotalCount,
+              val.key,
+              val.decision
+            );
+            if (val.change === undefined || val.change) {
+              realCounter += 1;
+            }
+            try {
+              await dispatchOperationToActualV3(
+                val.key,
+                vaultRandomID,
+                profileID,
+                val,
+                effectiveFsLocal,
+                fsEncrypt,
+                db,
+                conflictAction,
+                prevSyncBatch,
+                enableConditionalPut,
+                remoteMutationsOut
+              );
+            } catch (e: any) {
+              throw new Error(`${val.key}: ${e?.message ?? String(e)}`);
+            }
+          },
+          {
+            smallConcurrency:
+              fsEncrypt.innerFs.kind === "s3"
+                ? DUAL_LANE_SMALL_CONCURRENCY
+                : concurrency,
+            largeConcurrency: DUAL_LANE_LARGE_CONCURRENCY,
+            maxErrors: 3,
           }
+        );
+        potentialErrors.push(...laneErrors);
+      } else {
+        for (let k = 0; k < opsForQueue.length; ++k) {
+          const val = opsForQueue[k];
+          const key = val.key;
 
-          await dispatchOperationToActualV3(
-            key,
-            vaultRandomID,
-            profileID,
-            val,
-            fsLocal,
-            fsEncrypt,
-            db,
-            conflictAction,
-            enableConditionalPut
-          );
+          const fn = async () => {
+            await callbackSyncProcess?.(
+              triggerSource,
+              realCounter,
+              realTotalCount,
+              key,
+              val.decision
+            );
 
-          // console.debug(`finished ${key}`);
-        };
+            if (val.change === undefined || val.change) {
+              realCounter += 1;
+            }
 
-        queue.add(fn).catch((e) => {
-          const msg = `${key}: ${e.message}`;
-          potentialErrors.push(new Error(msg));
-          if (potentialErrors.length >= 3) {
-            tooManyErrors = true;
-            queue.pause();
-            queue.clear();
-          }
-        });
+            await dispatchOperationToActualV3(
+              key,
+              vaultRandomID,
+              profileID,
+              val,
+              effectiveFsLocal,
+              fsEncrypt,
+              db,
+              conflictAction,
+              prevSyncBatch,
+              enableConditionalPut,
+              remoteMutationsOut
+            );
+          };
+
+          queue.add(fn).catch((e) => {
+            const msg = `${key}: ${e.message}`;
+            potentialErrors.push(new Error(msg));
+            if (potentialErrors.length >= 3) {
+              tooManyErrors = true;
+              queue.pause();
+              queue.clear();
+            }
+          });
+        }
+
+        await queue.onIdle();
       }
 
-      await queue.onIdle();
-
       if (potentialErrors.length > 0) {
+        // Persist whatever succeeded before throwing so we don't lose progress
+        await commitPrevSyncBatchByVaultAndProfile(
+          db,
+          vaultRandomID,
+          profileID,
+          prevSyncBatch
+        );
+        prevSyncBatch.upserts.length = 0;
+        prevSyncBatch.deletes.length = 0;
+
         if (tooManyErrors) {
           potentialErrors.push(
             new Error("too many errors, stop the remaining tasks")
@@ -2120,6 +2281,15 @@ export const doActualSync = async (
     profiler?.insert(`doActualSync: step ${i} end`);
     profiler?.removeIndent();
   }
+
+  // P1: Single native IDB readwrite transaction commit for all prevSync mutations.
+  // Performs 0 IDB writes when nothing changed.
+  await commitPrevSyncBatchByVaultAndProfile(
+    db,
+    vaultRandomID,
+    profileID,
+    prevSyncBatch
+  );
 
   profiler?.insert(`doActualSync: exit`);
   profiler?.removeIndent();
@@ -2163,7 +2333,8 @@ export async function syncer(
     step: number,
     everythingOk: boolean
   ) => any,
-  callbackSyncProcess?: any
+  callbackSyncProcess?: any,
+  turboOptions?: TurboSyncOptions
 ) {
   console.info(`starting sync.`);
   markIsSyncingFunc(true);
@@ -2185,54 +2356,106 @@ export async function syncer(
     await statusBarFunc?.(triggerSource, step, everythingOk);
     profiler?.insert("start big sync func");
 
+    if (fsEncrypt.innerFs !== fsRemote) {
+      throw Error(`your enc should has inner of the remote`);
+    }
+
+    // M3: Fast-path Turbo S3 Per-Device Ring-Buffer Journal engine (1 RTT probe when idle,
+    // 2-3 RTT push/pull when dirty). Falls back cleanly to full scan on cold start, window
+    // overflow, cipher mismatch, or 24h daily reconcile.
+    if (
+      triggerSource !== "dry" &&
+      turboOptions !== undefined &&
+      settings.serviceType === "s3" &&
+      settings.s3.syncEngineMode === "turbo" &&
+      (settings.syncDirection ?? "bidirectional") === "bidirectional" &&
+      isS3LikeRemoteFs(fsRemote)
+    ) {
+      const compiledIgnore = compileRegexPatterns(settings.ignorePaths);
+      const compiledAllow = compileRegexPatterns(settings.onlyAllowPaths);
+      const turboRes = await tryTurboSyncS3({
+        fsLocal,
+        fsRemote,
+        fsEncrypt,
+        db,
+        vaultRandomID,
+        profileID,
+        configDir,
+        settings,
+        profiler,
+        turboOptions,
+        getProtectModifyPercentageErrorStrFunc,
+        isSkipped: (k) =>
+          checkIsSkipItemOrNotByName(
+            k,
+            settings.syncConfigDir ?? false,
+            settings.syncBookmarks ?? false,
+            settings.syncUnderscoreItems ?? false,
+            configDir,
+            compiledIgnore,
+            compiledAllow
+          ).finalIsIgnored,
+        runDualLane: (items, getSize, worker) =>
+          runDualLaneQueue(items, getSize, worker, {
+            smallConcurrency: DUAL_LANE_SMALL_CONCURRENCY,
+            largeConcurrency: DUAL_LANE_LARGE_CONCURRENCY,
+            maxErrors: 3,
+          }),
+      });
+      if (turboRes.executed) {
+        profiler?.insert(
+          turboRes.noChange
+            ? "finish turbo sync (no change, 1 RTT)"
+            : `finish turbo sync (pull=${turboRes.pulled}, push=${turboRes.pushed}, del=${turboRes.deleted}, ren=${turboRes.renamed})`
+        );
+        return;
+      }
+      profiler?.insert(`turbo fallback to full scan: ${turboRes.reason}`);
+    }
+
+    // Snapshot dirtyTracker BEFORE full-scan walk so concurrent user edits
+    // occurring during the full scan are preserved via MVCC compare-and-ack.
+    const preScanDirtySnapshot = turboOptions?.dirtyTracker?.snapshot();
+    const fullScanRemoteMutations: Omit<JournalEntry, "seq">[] = [];
+
+    // P1: Three-way parallel launch — password check, prevSync loading, and
+    // local vault walk run concurrently before full remote walk.
     step = 2;
     await notifyFunc?.(triggerSource, step);
     await ribboonFunc?.(triggerSource, step);
     await statusBarFunc?.(triggerSource, step, everythingOk);
-    if (fsEncrypt.innerFs !== fsRemote) {
-      throw Error(`your enc should has inner of the remote`);
-    }
-    const passwordCheckResult = await fsEncrypt.isPasswordOk();
+    const [passwordCheckResult, prevSyncEntityList, localEntityList] =
+      await Promise.all([
+        fsEncrypt.isPasswordOk(),
+        getAllPrevSyncRecordsByVaultAndProfile(db, vaultRandomID, profileID),
+        fsLocal.walk(),
+      ]);
     if (!passwordCheckResult.ok) {
       throw Error(passwordCheckResult.reason);
     }
-    profiler?.insert(
-      `finish step${step} (list partial remote and check password)`
-    );
-
-    // S7: Load local prevSync records BEFORE remote walk so S3 can skip HeadObject
-    // on unchanged ETags (O(N) -> O(Δ)) when useAccurateMTime is enabled.
-    const prevSyncEntityList = await getAllPrevSyncRecordsByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID
-    );
     fsEncrypt.setPrevSyncHint(prevSyncEntityList);
-    profiler?.insert(`finish loading prev sync (${prevSyncEntityList.length})`);
+    profiler?.insert(
+      `finish step${step} (parallel password check + prevSync(${prevSyncEntityList.length}) + local walk(${localEntityList.length}))`
+    );
 
     step = 3;
     await notifyFunc?.(triggerSource, step);
     await ribboonFunc?.(triggerSource, step);
     await statusBarFunc?.(triggerSource, step, everythingOk);
     const remoteEntityList = await fsEncrypt.walk();
-    // console.debug(`remoteEntityList:`);
-    // console.debug(remoteEntityList);
     profiler?.insert(`finish step${step} (list remote)`);
 
     step = 4;
     await notifyFunc?.(triggerSource, step);
     await ribboonFunc?.(triggerSource, step);
     await statusBarFunc?.(triggerSource, step, everythingOk);
-    const localEntityList = await fsLocal.walk();
-    // console.debug(`localEntityList:`);
-    // console.debug(localEntityList);
-    profiler?.insert(`finish step${step} (list local)`);
+    profiler?.insert(`finish step${step} (list local cached)`);
 
     step = 5;
     await notifyFunc?.(triggerSource, step);
     await ribboonFunc?.(triggerSource, step);
     await statusBarFunc?.(triggerSource, step, everythingOk);
-    profiler?.insert(`finish step${step} (prev sync)`);
+    profiler?.insert(`finish step${step} (prev sync cached)`);
 
     step = 6;
     await notifyFunc?.(triggerSource, step);
@@ -2300,9 +2523,38 @@ export async function syncer(
         triggerSource,
         callbackSyncProcess,
         settings.serviceType === "s3" &&
-          (settings.s3.enableConditionalPut ?? false)
+          (settings.s3.enableConditionalPut ?? false),
+        fullScanRemoteMutations,
+        turboOptions?.echoFilter
       );
       profiler?.insert(`finish step${step} (actual sync)`);
+
+      // M3: Seed per-device journal cursors (and advance own journal if full scan
+      // mutated S3) so peers see full-scan changes immediately and the next sync
+      // resumes Turbo O(1)/O(Δ) mode without dropping edits made during the scan.
+      if (
+        settings.serviceType === "s3" &&
+        settings.s3.syncEngineMode === "turbo" &&
+        (settings.syncDirection ?? "bidirectional") === "bidirectional" &&
+        isS3LikeRemoteFs(fsRemote)
+      ) {
+        try {
+          await seedTurboJournalAfterFullScan(
+            fsRemote,
+            fsEncrypt,
+            db,
+            vaultRandomID,
+            profileID,
+            settings,
+            turboOptions?.dirtyTracker,
+            preScanDirtySnapshot,
+            fullScanRemoteMutations
+          );
+          profiler?.insert("finish seeding turbo journal state");
+        } catch (seedErr) {
+          console.warn("Failed to seed S3 turbo journal state:", seedErr);
+        }
+      }
     } else {
       await notifyFunc?.(triggerSource, step);
       await ribboonFunc?.(triggerSource, step);

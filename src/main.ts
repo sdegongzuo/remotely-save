@@ -6,6 +6,7 @@ import {
   type EventRef,
   Events,
   FileSystemAdapter,
+  MarkdownView,
   type Modal,
   Notice,
   Platform,
@@ -54,9 +55,15 @@ import {
   DEFAULT_WEBDIS_CONFIG,
   DEFAULT_YANDEXDISK_CONFIG,
 } from "./defaultConfigs";
+import {
+  DirtyTracker,
+  SyncEchoFilter,
+  toCanonicalVaultPath,
+} from "./dirtyTracker";
 import { getClient } from "./fsGetter";
 import { I18n } from "./i18n";
 import type { LangTypeAndAuto, TransItemType } from "./i18n";
+import { LifecycleScheduler } from "./lifecycleScheduler";
 import {
   type InternalDBs,
   clearAllLoggerOutputRecords,
@@ -67,7 +74,7 @@ import {
   upsertLastFailedSyncTimeByVault,
   upsertLastSuccessSyncTimeByVault,
 } from "./localdb";
-import { changeMobileStatusBar } from "./misc";
+import { RS_META_FOLDER, changeMobileStatusBar, mkdirpInVault } from "./misc";
 import type { Profiler } from "./profiler";
 import { RemotelySaveSettingTab } from "./settingsTab";
 
@@ -178,6 +185,27 @@ export default class RemotelySavePlugin extends Plugin {
   debouncedSyncOnSave?: ReturnType<typeof debounce>;
   syncOnSaveVaultEventRefs: EventRef[] = [];
   syncOnSaveDoneEventRef?: EventRef;
+  dirtyTracker = new DirtyTracker();
+  echoFilter = new SyncEchoFilter();
+  lifecycleScheduler?: LifecycleScheduler;
+  private seamlessVaultRefs: EventRef[] = [];
+  private seamlessWorkspaceRefs: EventRef[] = [];
+  private seamlessSyncEventRefs: EventRef[] = [];
+  private seamlessDomCleanupFns: (() => void)[] = [];
+  private lastKeystrokeAtMs = 0;
+  private safeWriter?: {
+    recordKeystroke: (atMs?: number) => void;
+    applyRemoteFile: (
+      path: string,
+      content: ArrayBuffer,
+      mtime: number | undefined,
+      deviceId: string,
+      bridge: any,
+      options?: { isLocalModified?: boolean }
+    ) => Promise<any>;
+    dispose: () => void;
+  };
+  private lastConflictHint?: string;
   i18n!: I18n;
   vaultRandomID!: string;
   private dbReadyPromise?: Promise<void>;
@@ -205,6 +233,11 @@ export default class RemotelySavePlugin extends Plugin {
           vaultRandomIDFromOldConfigFile,
           profileID
         );
+        await this.dirtyTracker.ensureLoaded(
+          this.db,
+          this.vaultRandomID,
+          profileID
+        );
       })().catch((err) => {
         this.dbReadyPromise = undefined;
         throw err;
@@ -212,6 +245,20 @@ export default class RemotelySavePlugin extends Plugin {
       this.dbReadyPromise = p;
     }
     await this.dbReadyPromise;
+  }
+
+  async ensureDirtyTrackerReady(
+    profileID = this.getCurrProfileID()
+  ): Promise<void> {
+    await this.ensureDBReady();
+    if (this.isUnloaded) {
+      return;
+    }
+    await this.dirtyTracker.ensureLoaded(
+      this.db,
+      this.vaultRandomID,
+      profileID
+    );
   }
 
   private async _initDeferredStartup(): Promise<void> {
@@ -249,7 +296,10 @@ export default class RemotelySavePlugin extends Plugin {
     this.enableAutoClearSyncPlanHist();
   }
 
-  async syncRun(triggerSource: SyncTriggerSourceType = "manual") {
+  async syncRun(
+    triggerSource: SyncTriggerSourceType = "manual",
+    options?: { forceFullReconcile?: boolean }
+  ) {
     const t = (x: TransItemType, vars?: any) => {
       return this.i18n.t(x, vars);
     };
@@ -318,14 +368,19 @@ export default class RemotelySavePlugin extends Plugin {
         this.app.vault.getName(),
         async () => await this.saveSettings()
       );
+      const useWarmCipher =
+        this.settings.serviceType === "s3" &&
+        this.settings.s3.syncEngineMode === "turbo";
       const fsEncryptInstance = new FakeFsEncrypt(
         fsRemote,
         this.settings.password ?? "",
-        this.settings.encryptionMethod ?? "rclone-base64"
+        this.settings.encryptionMethod ?? "rclone-base64",
+        { useWarmCipherCache: useWarmCipher }
       );
       fsEncrypt = fsEncryptInstance;
 
       const profileID = this.getCurrProfileID();
+      await this.ensureDirtyTrackerReady(profileID);
 
       const getProtectError = (
         protectModifyPercentage: number,
@@ -446,12 +501,22 @@ export default class RemotelySavePlugin extends Plugin {
 
       const errNotifyFunc = async (s: SyncTriggerSourceType, error: Error) => {
         console.error(error);
+        const { isFatalSyncError } =
+          require("../pro/src/s3TurboSync") as typeof import("../pro/src/s3TurboSync");
+        const isBackground = s !== "manual" && s !== "dry";
+        // P4: Background syncs only pop Notices for fatal non-recoverable errors;
+        // network/offline errors silently keep DirtyTracker queue & show status bar.
+        if (isBackground && !isFatalSyncError(error)) {
+          return;
+        }
         if (error instanceof AggregateError) {
           for (const e of error.errors) {
-            getNotice(s, e.message, 10 * 1000);
+            if (!isBackground || isFatalSyncError(e)) {
+              new Notice(e.message, 10 * 1000);
+            }
           }
         } else {
-          getNotice(s, error?.message ?? "error while sync", 10 * 1000);
+          new Notice(error?.message ?? "error while sync", 10 * 1000);
         }
       };
 
@@ -528,6 +593,42 @@ export default class RemotelySavePlugin extends Plugin {
 
       const configSaver = async () => await this.saveSettings();
 
+      const turboOptions =
+        this.settings.serviceType === "s3" &&
+        this.settings.s3.syncEngineMode === "turbo"
+          ? {
+              dirtyTracker: this.dirtyTracker,
+              echoFilter: this.echoFilter,
+              forceFullReconcile: options?.forceFullReconcile ?? false,
+              onDeferredRetry: () => {
+                this.lifecycleScheduler?.notifyDeferredRetry();
+              },
+              safeWriteFile: async (
+                path: string,
+                content: ArrayBuffer,
+                mtime: number | undefined,
+                remoteDeviceId: string,
+                writeOpts?: { isLocalModified?: boolean }
+              ) => {
+                const writer = this._ensureSafeWriter();
+                const bridge = this._buildActiveEditorBridge(profileID);
+                const res = await writer.applyRemoteFile(
+                  path,
+                  content,
+                  mtime,
+                  remoteDeviceId,
+                  bridge,
+                  writeOpts
+                );
+                if (res.status === "conflict_saved" && res.conflictPath) {
+                  this.lastConflictHint = res.conflictPath;
+                  this._updatePendingStatusBar();
+                }
+                return res;
+              },
+            }
+          : undefined;
+
       await syncer(
         fsLocal,
         fsRemote,
@@ -547,7 +648,8 @@ export default class RemotelySavePlugin extends Plugin {
         errNotifyFunc,
         ribboonFunc,
         statusBarFunc,
-        callbackSyncProcess
+        callbackSyncProcess,
+        turboOptions
       );
     } finally {
       fsEncrypt?.closeResources();
@@ -1101,6 +1203,15 @@ export default class RemotelySavePlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "s3-force-full-reconcile",
+      name: t("command_s3_reconcile"),
+      icon: iconNameSyncWait,
+      callback: async () => {
+        this.syncRun("manual", { forceFullReconcile: true });
+      },
+    });
+
+    this.addCommand({
       id: "export-sync-plans-1-only-change",
       name: t("command_exportsyncplans_1_only_change"),
       icon: iconNameLogs,
@@ -1192,7 +1303,7 @@ export default class RemotelySavePlugin extends Plugin {
     } else {
       this.enableAutoSyncIfSet();
       this.enableInitSyncIfSet();
-      this.toggleSyncOnSaveIfSet();
+      this.refreshSyncSchedulers();
     }
   }
 
@@ -1201,6 +1312,18 @@ export default class RemotelySavePlugin extends Plugin {
     this.isUnloaded = true;
     this.syncRibbon = undefined;
     this._clearSyncOnSaveListeners();
+    this._clearSeamlessSyncListeners();
+    this.echoFilter.clear();
+    this.dirtyTracker.dispose();
+    this.safeWriter?.dispose();
+    this.safeWriter = undefined;
+    try {
+      const { clearWarmCipherCache } =
+        require("./encryptRClone") as typeof import("./encryptRClone");
+      clearWarmCipherCache();
+    } catch {
+      // ignore
+    }
     if (this.initRunTimeoutID !== undefined) {
       window.clearTimeout(this.initRunTimeoutID);
       this.initRunTimeoutID = undefined;
@@ -1338,6 +1461,18 @@ export default class RemotelySavePlugin extends Plugin {
     }
     if (this.settings.s3.enableConditionalPut === undefined) {
       this.settings.s3.enableConditionalPut = false;
+      dirty = true;
+    }
+    if (this.settings.s3.enableUnsignedPayload === undefined) {
+      this.settings.s3.enableUnsignedPayload = true;
+      dirty = true;
+    }
+    if (this.settings.s3.syncEngineMode === undefined) {
+      this.settings.s3.syncEngineMode = "turbo";
+      dirty = true;
+    }
+    if (this.settings.s3.seamlessBackgroundSync === undefined) {
+      this.settings.s3.seamlessBackgroundSync = true;
       dirty = true;
     }
     if (this.settings.ignorePaths === undefined) {
@@ -1812,8 +1947,318 @@ export default class RemotelySavePlugin extends Plugin {
     this.syncOnSaveVaultEventRefs = [];
   }
 
+  refreshSyncSchedulers(): void {
+    this.enableSeamlessSyncIfSet();
+    this.toggleSyncOnSaveIfSet();
+  }
+
+  private _ensureSafeWriter() {
+    if (this.safeWriter === undefined) {
+      const { ActiveEditorSafeWriter } =
+        require("./editorSafeWriter") as typeof import("./editorSafeWriter");
+      this.safeWriter = new ActiveEditorSafeWriter({
+        getLastKeystrokeAtMs: () => this.lastKeystrokeAtMs,
+      });
+    }
+    return this.safeWriter;
+  }
+
+  private _buildActiveEditorBridge(profileID: string) {
+    return {
+      getActivePath: () => {
+        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+        return view?.file?.path;
+      },
+      getActiveEditorState: () => {
+        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+        if (!view?.editor) {
+          return undefined;
+        }
+        return {
+          text: view.editor.getValue(),
+          cursor: view.editor.getCursor(),
+        };
+      },
+      applyToActiveEditor: async (
+        path: string,
+        newText: string,
+        restoreCursor: { line: number; ch: number }
+      ) => {
+        const af = this.app.vault.getAbstractFileByPath(path);
+        if (af instanceof TFile) {
+          const byteLen = new TextEncoder().encode(newText).byteLength;
+          this.echoFilter.expectWrite(path, Date.now(), byteLen);
+          await this.app.vault.process(af, () => newText);
+          // Refresh fingerprint with exact post-write stat from Obsidian
+          this.echoFilter.expectWrite(path, af.stat.mtime, af.stat.size);
+          const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+          if (view?.file?.path === path && view.editor) {
+            view.editor.setCursor(restoreCursor);
+          }
+        }
+      },
+      writeBinary: async (
+        path: string,
+        content: ArrayBuffer,
+        mtime?: number
+      ) => {
+        await mkdirpInVault(path, this.app.vault);
+        const effMtime = mtime ?? Date.now();
+        this.echoFilter.expectWrite(path, effMtime, content.byteLength);
+        await this.app.vault.adapter.writeBinary(
+          path,
+          content,
+          mtime ? { mtime, ctime: mtime } : undefined
+        );
+      },
+      readText: async (path: string) => {
+        try {
+          if (await this.app.vault.adapter.exists(path)) {
+            return await this.app.vault.adapter.read(path);
+          }
+        } catch {
+          // ignore
+        }
+        return undefined;
+      },
+      exists: async (path: string) => {
+        return await this.app.vault.adapter.exists(path);
+      },
+      getBaseText: async (path: string) => {
+        if (this.settings.conflictAction !== "smart_conflict") {
+          return undefined;
+        }
+        try {
+          const { getFileContentHistoryByVaultAndProfile } =
+            require("../pro/src/localdb") as typeof import("../pro/src/localdb");
+          const buf = await getFileContentHistoryByVaultAndProfile(
+            this.db,
+            this.vaultRandomID,
+            profileID,
+            { key: path, keyRaw: path, sizeRaw: 0 }
+          );
+          if (!buf) {
+            return undefined;
+          }
+          return new TextDecoder("utf-8").decode(buf);
+        } catch {
+          return undefined;
+        }
+      },
+    };
+  }
+
+  private _updatePendingStatusBar(): void {
+    if (this.statusBarElement === undefined || this.isSyncing) {
+      return;
+    }
+    const t = (x: TransItemType, vars?: any) => this.i18n.t(x, vars);
+    const pending = this.dirtyTracker.pendingCount();
+    if (this.lastConflictHint) {
+      const hint = this.lastConflictHint;
+      this.statusBarElement.setText(t("statusbar_conflict_saved"));
+      this.statusBarElement.setAttribute(
+        "aria-label",
+        t("statusbar_conflict_saved_label", { path: hint })
+      );
+      return;
+    }
+    if (pending > 0) {
+      this.statusBarElement.setText(
+        t("statusbar_pending_sync", { count: pending })
+      );
+      this.statusBarElement.setAttribute(
+        "aria-label",
+        t("statusbar_pending_sync_label", { count: pending })
+      );
+    }
+  }
+
+  _clearSeamlessSyncListeners(): void {
+    this.lifecycleScheduler?.dispose();
+    this.lifecycleScheduler = undefined;
+    for (const ref of this.seamlessVaultRefs) {
+      this.app.vault.offref(ref);
+    }
+    for (const ref of this.seamlessWorkspaceRefs) {
+      this.app.workspace.offref(ref);
+    }
+    for (const ref of this.seamlessSyncEventRefs) {
+      this.syncEvent?.offref(ref);
+    }
+    this.seamlessVaultRefs = [];
+    this.seamlessWorkspaceRefs = [];
+    this.seamlessSyncEventRefs = [];
+    for (const cleanup of this.seamlessDomCleanupFns) {
+      cleanup();
+    }
+    this.seamlessDomCleanupFns = [];
+  }
+
+  enableSeamlessSyncIfSet(): void {
+    this._clearSeamlessSyncListeners();
+    const shouldEnable =
+      this.settings.agreeToUseSyncV3 &&
+      this.settings.serviceType === "s3" &&
+      this.settings.s3.syncEngineMode === "turbo" &&
+      this.settings.s3.seamlessBackgroundSync !== false;
+
+    if (!shouldEnable) {
+      return;
+    }
+
+    const scheduler = new LifecycleScheduler({
+      onTrigger: () => {
+        if (this.isUnloaded) {
+          return;
+        }
+        if (this.isSyncing) {
+          this.hasPendingSyncOnSave = true;
+          return;
+        }
+        this.hasPendingSyncOnSave = false;
+        this.lastConflictHint = undefined;
+        void this.syncRun("auto_sync_on_save");
+      },
+    });
+    this.lifecycleScheduler = scheduler;
+
+    this.app.workspace.onLayoutReady(() => {
+      if (this.lifecycleScheduler !== scheduler || this.isUnloaded) {
+        return;
+      }
+
+      const isTrackablePath = (p: string): boolean => {
+        return p !== "" && p !== "/" && !p.startsWith(`${RS_META_FOLDER}/`);
+      };
+
+      const onModify = (file: TAbstractFile) => {
+        if (file instanceof TFolder) {
+          return;
+        }
+        const canonical = toCanonicalVaultPath(file.path, false);
+        if (!isTrackablePath(canonical)) {
+          return;
+        }
+        const stat = file instanceof TFile ? file.stat : undefined;
+        if (this.echoFilter.consumeWriteEcho(canonical, stat)) {
+          return;
+        }
+        this.dirtyTracker.markModify(canonical);
+        this._updatePendingStatusBar();
+        scheduler.notifyModify();
+      };
+      const onCreate = (file: TAbstractFile) => {
+        const isFolder = file instanceof TFolder;
+        const canonical = toCanonicalVaultPath(file.path, isFolder);
+        if (!isTrackablePath(canonical)) {
+          return;
+        }
+        if (isFolder) {
+          if (this.echoFilter.consumeMkdirEcho(canonical)) {
+            return;
+          }
+        } else {
+          const stat = file instanceof TFile ? file.stat : undefined;
+          if (this.echoFilter.consumeWriteEcho(canonical, stat)) {
+            return;
+          }
+        }
+        this.dirtyTracker.markCreate(canonical);
+        this._updatePendingStatusBar();
+        scheduler.notifyStructuralChange();
+      };
+      const onDelete = (file: TAbstractFile) => {
+        const isFolder = file instanceof TFolder;
+        const canonical = toCanonicalVaultPath(file.path, isFolder);
+        if (!isTrackablePath(canonical)) {
+          return;
+        }
+        if (this.echoFilter.consumeDeleteEcho(canonical)) {
+          return;
+        }
+        this.dirtyTracker.markDelete(canonical);
+        this._updatePendingStatusBar();
+        scheduler.notifyStructuralChange();
+      };
+      const onRename = (file: TAbstractFile, oldPath: string) => {
+        const isFolder = file instanceof TFolder;
+        const newCanonical = toCanonicalVaultPath(file.path, isFolder);
+        const oldCanonical = toCanonicalVaultPath(oldPath, isFolder);
+        if (!isTrackablePath(newCanonical) && !isTrackablePath(oldCanonical)) {
+          return;
+        }
+        if (this.echoFilter.consumeRenameEcho(oldCanonical, newCanonical)) {
+          return;
+        }
+        const stat =
+          file instanceof TFile
+            ? { mtime: file.stat.mtime, size: file.stat.size }
+            : undefined;
+        this.dirtyTracker.markRename(oldCanonical, newCanonical, stat);
+        this._updatePendingStatusBar();
+        scheduler.notifyStructuralChange();
+      };
+      const onEditorChange = () => {
+        const now = Date.now();
+        this.lastKeystrokeAtMs = now;
+        this.safeWriter?.recordKeystroke(now);
+      };
+      const onSyncDone = () => {
+        if (this.hasPendingSyncOnSave && !this.isSyncing) {
+          this.hasPendingSyncOnSave = false;
+          void this.syncRun("auto_sync_on_save");
+        }
+      };
+
+      const vaultRefs: EventRef[] = [
+        this.app.vault.on("modify", onModify),
+        this.app.vault.on("create", onCreate),
+        this.app.vault.on("delete", onDelete),
+        this.app.vault.on("rename", onRename),
+      ];
+      const workspaceRefs: EventRef[] = [
+        this.app.workspace.on("editor-change", onEditorChange),
+      ];
+      const syncRefs: EventRef[] = [];
+      const doneRef = this.syncEvent?.on("SYNC_DONE", onSyncDone);
+      if (doneRef !== undefined) {
+        syncRefs.push(doneRef);
+      }
+      this.seamlessVaultRefs = vaultRefs;
+      this.seamlessWorkspaceRefs = workspaceRefs;
+      this.seamlessSyncEventRefs = syncRefs;
+      for (const ref of [...vaultRefs, ...workspaceRefs, ...syncRefs]) {
+        this.registerEvent(ref);
+      }
+
+      const onFocus = () => scheduler.notifyForeground();
+      const onVisChange = () => scheduler.notifyVisibilityChange();
+      const onOnline = () => scheduler.notifyOnline();
+      window.addEventListener("focus", onFocus);
+      document.addEventListener("visibilitychange", onVisChange);
+      window.addEventListener("online", onOnline);
+      this.seamlessDomCleanupFns = [
+        () => window.removeEventListener("focus", onFocus),
+        () => document.removeEventListener("visibilitychange", onVisChange),
+        () => window.removeEventListener("online", onOnline),
+      ];
+
+      scheduler.scheduleNextIdleProbe();
+    });
+  }
+
   toggleSyncOnSaveIfSet() {
     this._clearSyncOnSaveListeners();
+
+    // Avoid double-triggering when seamless S3 background sync is active
+    if (
+      this.settings.serviceType === "s3" &&
+      this.settings.s3.syncEngineMode === "turbo" &&
+      this.settings.s3.seamlessBackgroundSync !== false
+    ) {
+      return;
+    }
 
     if (
       this.settings.syncOnSaveAfterMilliseconds !== undefined &&
@@ -1943,6 +2388,11 @@ export default class RemotelySavePlugin extends Plugin {
     lastFailedSyncMillis: number | null | undefined
   ) {
     if (this.statusBarElement === undefined) return;
+
+    if (syncStatus === "not_syncing" && this.dirtyTracker.pendingCount() > 0) {
+      this._updatePendingStatusBar();
+      return;
+    }
 
     // console.debug(lastSuccessSyncMillis);
     // console.debug(lastFailedSyncMillis);

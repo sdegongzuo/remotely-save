@@ -119,7 +119,7 @@ export class SyncAlgoV3Modal extends Modal {
       this.plugin.saveAgreeToUseNewSyncAlgorithm();
       this.plugin.enableAutoSyncIfSet();
       this.plugin.enableInitSyncIfSet();
-      this.plugin.toggleSyncOnSaveIfSet();
+      this.plugin.refreshSyncSchedulers();
     } else {
       console.info("do not agree to use the new algorithm");
       this.plugin.unload();

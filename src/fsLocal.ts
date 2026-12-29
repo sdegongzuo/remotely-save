@@ -2,7 +2,7 @@ import { DEFAULT_DEBUG_FOLDER, type Entity } from "./baseTypes";
 import { FakeFs } from "./fsAll";
 
 import { TFile, TFolder, type Vault } from "obsidian";
-import { mkdirpInVault, statFix, unixTimeToStr } from "./misc";
+import { mkdirpInVault, statFix } from "./misc";
 import { listFilesInObsFolder } from "./obsFolderLister";
 import type { Profiler } from "./profiler";
 
@@ -136,9 +136,6 @@ export class FakeFsLocal extends FakeFs {
       ctimeCli: statRes.ctime,
       mtimeCli: statRes.mtime,
       mtimeSvr: statRes.mtime,
-      ctimeCliFmt: unixTimeToStr(statRes.ctime),
-      mtimeCliFmt: unixTimeToStr(statRes.mtime),
-      mtimeSvrFmt: unixTimeToStr(statRes.mtime),
       size: statRes.size, // local always unencrypted
       sizeRaw: statRes.size,
     };
@@ -156,6 +153,7 @@ export class FakeFsLocal extends FakeFs {
     mtime: number,
     ctime: number
   ): Promise<Entity> {
+    await mkdirpInVault(key, this.vault);
     await this.vault.adapter.writeBinary(key, content, {
       mtime: mtime,
       ctime: ctime,
@@ -168,6 +166,7 @@ export class FakeFsLocal extends FakeFs {
   }
 
   async rename(key1: string, key2: string): Promise<void> {
+    await mkdirpInVault(key2, this.vault);
     return await this.vault.adapter.rename(key1, key2);
   }
 

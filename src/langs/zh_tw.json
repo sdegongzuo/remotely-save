@@ -382,5 +382,18 @@
   "syncalgov3_button_agree": "同意",
   "syncalgov3_button_disagree": "不同意",
 
-  "menu_check_file_stat": "檢視檔案屬性"
+  "menu_check_file_stat": "檢視檔案屬性",
+  "command_s3_reconcile": "S3: 強制全量校準 (Turbo)",
+  "settings_s3_syncenginemode": "S3 同步引擎模式",
+  "settings_s3_syncenginemode_desc": "Turbo 使用每裝置 gzip 壓縮環形日誌（1 RTT 探活，極低 OSS 下行流量）；Compat 使用全量掃描。",
+  "settings_s3_syncenginemode_turbo": "Turbo 極速無感（推薦）",
+  "settings_s3_syncenginemode_compat": "Compat 相容全掃",
+  "settings_s3_unsignedpayload": "啟用 UNSIGNED-PAYLOAD（HTTPS）",
+  "settings_s3_unsignedpayload_desc": "HTTPS 下跳過上傳前全量 SHA-256 計算以降低行動端 CPU 消耗；若閘道拒收則自動回退。",
+  "settings_s3_seamlesssync": "無感背景同步",
+  "settings_s3_seamlesssync_desc": "編輯停筆 1.5s、切回前景、連網恢復自動同步；斷網靜默排隊，僅致命錯誤彈窗。",
+  "statusbar_pending_sync": "☁ 待同步 ({{count}})",
+  "statusbar_pending_sync_label": "{{count}} 個本地變更等待同步（連網後自動補齊）",
+  "statusbar_conflict_saved": "☁ 衝突副本",
+  "statusbar_conflict_saved_label": "已儲存衝突副本: {{path}}"
 }

@@ -329,13 +329,29 @@ export class FakeFsEncrypt extends FakeFs {
         keyEnc = key;
       } else {
         keyEnc = await this._encryptName(key);
+        this.cacheMapEncToOrig.set(keyEnc, key);
       }
       this.cacheMapOrigToEnc[key] = keyEnc;
     }
 
-    if (this.isPasswordEmpty() || this.isFolderAware()) {
+    if (this.isPasswordEmpty()) {
       const innerEntity = await this.innerFs.mkdir(keyEnc, mtime, ctime);
       return copyEntityAndCopyKeyEncSizeEnc(innerEntity);
+    } else if (this.isFolderAware()) {
+      const innerEntity = await this.innerFs.mkdir(keyEnc, mtime, ctime);
+      return {
+        key: key,
+        keyRaw: innerEntity.keyRaw,
+        keyEnc: innerEntity.keyRaw,
+        mtimeCli: innerEntity.mtimeCli,
+        mtimeSvr: innerEntity.mtimeSvr,
+        size: 0,
+        sizeEnc: innerEntity.sizeRaw ?? 0,
+        sizeRaw: innerEntity.sizeRaw ?? 0,
+        hash: undefined,
+        etag: innerEntity.etag,
+        synthesizedFolder: innerEntity.synthesizedFolder,
+      };
     } else {
       const now = Date.now();
       let content = new ArrayBuffer(0);

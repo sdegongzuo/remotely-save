@@ -384,5 +384,18 @@
   "syncalgov3_button_agree": "Agree",
   "syncalgov3_button_disagree": "Do Not Agree",
 
-  "menu_check_file_stat": "Check file stats"
+  "menu_check_file_stat": "Check file stats",
+  "command_s3_reconcile": "S3: Force full reconcile (Turbo)",
+  "settings_s3_syncenginemode": "S3 Sync Engine Mode",
+  "settings_s3_syncenginemode_desc": "Turbo uses per-device gzipped ring-buffer journals (1 RTT probe, ultra-low OSS egress). Compat uses full bucket listing.",
+  "settings_s3_syncenginemode_turbo": "Turbo (Recommended)",
+  "settings_s3_syncenginemode_compat": "Compat (Full Scan)",
+  "settings_s3_unsignedpayload": "Enable UNSIGNED-PAYLOAD (HTTPS)",
+  "settings_s3_unsignedpayload_desc": "Skip SHA-256 payload hashing on HTTPS PUT/UploadPart to cut mobile CPU use. Auto-falls back if rejected.",
+  "settings_s3_seamlesssync": "Seamless Background Sync",
+  "settings_s3_seamlesssync_desc": "Auto-sync on edit (1.5s debounce), foreground focus, and network recovery. Silent offline queue, fatal-only notices.",
+  "statusbar_pending_sync": "☁ Pending ({{count}})",
+  "statusbar_pending_sync_label": "{{count}} local change(s) pending sync (will auto-sync when online)",
+  "statusbar_conflict_saved": "☁ Conflict copy",
+  "statusbar_conflict_saved_label": "Conflict copy saved: {{path}}"
 }

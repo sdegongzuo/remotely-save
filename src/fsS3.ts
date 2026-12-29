@@ -572,7 +572,40 @@ export class FakeFsS3 extends FakeFs {
   }
 
   async rename(key1: string, key2: string): Promise<void> {
-    throw Error(`rename not implemented for s3`);
+    await this.copyObject(key1, key2);
+    await this.rm(key1);
+  }
+
+  /**
+   * M2: Zero-egress server-side S3 CopyObject (preserves original mtime metadata via COPY directive).
+   */
+  async copyObject(
+    srcKey: string,
+    dstKey: string,
+    mtime?: number,
+    _ctime?: number
+  ): Promise<Entity> {
+    const remotePrefix = this.s3Config.remotePrefix ?? "";
+    const srcRemote = getRemoteWithPrefixPath(srcKey, remotePrefix);
+    const dstRemote = getRemoteWithPrefixPath(dstKey, remotePrefix);
+    const copyRes = await this.s3Client.copyObject(srcRemote, dstRemote, {
+      metadataDirective: "COPY",
+    });
+    const mtimeSvr = Math.floor(copyRes.lastModified.valueOf() / 1000.0) * 1000;
+    const mtimeCli =
+      this.s3Config.useAccurateMTime && mtime !== undefined && mtime > 0
+        ? Math.floor(mtime / 1000.0) * 1000
+        : mtimeSvr;
+    return {
+      key: dstKey,
+      keyRaw: dstKey,
+      mtimeSvr,
+      mtimeCli,
+      sizeRaw: 0,
+      size: 0,
+      etag: copyRes.etag,
+      synthesizedFolder: false,
+    };
   }
 
   async rm(key: string): Promise<void> {

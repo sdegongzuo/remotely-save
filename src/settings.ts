@@ -113,6 +113,9 @@ class PasswordModal extends Modal {
         button.setButtonText(t("modal_password_secondconfirm"));
         button.onClick(async () => {
           this.plugin.settings.password = this.newPassword;
+          const { clearWarmCipherCache } =
+            require("./encryptRClone") as typeof import("./encryptRClone");
+          clearWarmCipherCache();
           if (this.newPassword !== "") {
             this.encryptionMethodSetting.settingEl.removeClass(
               "settings-encryption-method-hide"
@@ -1148,6 +1151,47 @@ export class RemotelySaveSettingTabImpl extends PluginSettingTab {
       });
 
     new Setting(s3Div)
+      .setName(t("settings_s3_syncenginemode"))
+      .setDesc(t("settings_s3_syncenginemode_desc"))
+      .addDropdown((dropdown) => {
+        dropdown.addOption("turbo", t("settings_s3_syncenginemode_turbo"));
+        dropdown.addOption("compat", t("settings_s3_syncenginemode_compat"));
+        dropdown
+          .setValue(this.plugin.settings.s3.syncEngineMode ?? "turbo")
+          .onChange(async (val) => {
+            this.plugin.settings.s3.syncEngineMode =
+              val === "compat" ? "compat" : "turbo";
+            await this.plugin.saveSettings();
+            this.plugin.refreshSyncSchedulers();
+          });
+      });
+
+    new Setting(s3Div)
+      .setName(t("settings_s3_unsignedpayload"))
+      .setDesc(t("settings_s3_unsignedpayload_desc"))
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.s3.enableUnsignedPayload ?? true)
+          .onChange(async (val) => {
+            this.plugin.settings.s3.enableUnsignedPayload = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(s3Div)
+      .setName(t("settings_s3_seamlesssync"))
+      .setDesc(t("settings_s3_seamlesssync_desc"))
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.s3.seamlessBackgroundSync ?? true)
+          .onChange(async (val) => {
+            this.plugin.settings.s3.seamlessBackgroundSync = val;
+            await this.plugin.saveSettings();
+            this.plugin.refreshSyncSchedulers();
+          });
+      });
+
+    new Setting(s3Div)
       .setName(t("settings_checkonnectivity"))
       .setDesc(t("settings_checkonnectivity_desc"))
       .addButton(async (button) => {
@@ -2148,6 +2192,7 @@ export class RemotelySaveSettingTabImpl extends PluginSettingTab {
             );
 
             await this.plugin.saveSettings();
+            this.plugin.refreshSyncSchedulers();
           });
       });
 

@@ -363,13 +363,16 @@ export const unixTimeToStr = (x: number | undefined | null, hasMs = false) => {
   if (x === undefined || x === null || Number.isNaN(x)) {
     return undefined;
   }
-  if (hasMs) {
-    // 1716712162574 => '2024-05-26T16:29:22.574+08:00'
-    return window.moment(x).toISOString(true);
-  } else {
-    // 1716712162574 => '2024-05-26T16:29:22+08:00'
-    return window.moment(x).format() as string;
+  if (typeof window !== "undefined" && typeof window.moment === "function") {
+    if (hasMs) {
+      // 1716712162574 => '2024-05-26T16:29:22.574+08:00'
+      return window.moment(x).toISOString(true);
+    } else {
+      // 1716712162574 => '2024-05-26T16:29:22+08:00'
+      return window.moment(x).format() as string;
+    }
   }
+  return new Date(x).toISOString();
 };
 
 /**

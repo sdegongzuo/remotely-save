@@ -109,6 +109,30 @@ export function threeWayMerge(a: string, b: string, orig: string) {
   return mergeDigInModified(a, orig, b).result.join("\n");
 }
 
+/**
+ * Three-way merge returning both merged text and whether a hard same-line
+ * conflict occurred (used by active-editor safe writer to avoid inserting
+ * conflict markers into a live document).
+ */
+export function mergeTextWithConflictFlag(
+  localText: string,
+  remoteText: string,
+  baseText: string | undefined
+): { mergedText: string; hasConflict: boolean } {
+  if (localText === remoteText) {
+    return { mergedText: localText, hasConflict: false };
+  }
+  const orig =
+    baseText !== undefined ? baseText : getLCSText(localText, remoteText);
+  const { conflict, result } = mergeDigIn(localText, orig, remoteText, {
+    stringSeparator: /\n/,
+  });
+  return {
+    mergedText: result.join("\n"),
+    hasConflict: conflict,
+  };
+}
+
 export async function mergeFile(
   key: string,
   left: FakeFs,
