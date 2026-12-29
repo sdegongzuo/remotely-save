@@ -13,6 +13,8 @@ if you want to view the source, please visit the github repository of this plugi
 console.log(`esbuild version = ${esbuild.version}`);
 
 const prod = process.argv[2] === "production";
+const s3Only = process.env.REMOTELY_SAVE_S3_ONLY === "1";
+const outfile = process.env.OUTFILE || (s3Only ? "main.s3.js" : "main.js");
 
 const DEFAULT_DROPBOX_APP_KEY = process.env.DROPBOX_APP_KEY || "";
 const DEFAULT_ONEDRIVE_CLIENT_ID = process.env.ONEDRIVE_CLIENT_ID || "";
@@ -31,6 +33,25 @@ const DEFAULT_YANDEXDISK_CLIENT_SECRET =
   process.env.YANDEXDISK_CLIENT_SECRET || "";
 const DEFAULT_KOOFR_CLIENT_ID = process.env.KOOFR_CLIENT_ID || "";
 const DEFAULT_KOOFR_CLIENT_SECRET = process.env.KOOFR_CLIENT_SECRET || "";
+
+const s3OnlyStripPlugin = {
+  name: "s3-only-strip-providers",
+  setup(build) {
+    if (!s3Only) {
+      return;
+    }
+    const nonS3ModulePattern =
+      /(?:^|[\\/])(?:fsDropbox|fsOnedrive|fsOnedriveFull|fsWebdav|fsWebdis|fsGoogleDrive|fsBox|fsPCloud|fsYandexDisk|fsKoofr|fsAzureBlobStorage|settingsOnedriveFull|settingsGoogleDrive|settingsBox|settingsPCloud|settingsYandexDisk|settingsKoofr|settingsAzureBlobStorage|settingsPro|settingsClearDupFiles|account)(?:\.ts)?$/;
+    build.onResolve({ filter: nonS3ModulePattern }, (args) => ({
+      path: args.path,
+      namespace: "s3-only-stub",
+    }));
+    build.onLoad({ filter: /.*/, namespace: "s3-only-stub" }, () => ({
+      contents: "module.exports = {};",
+      loader: "js",
+    }));
+  },
+};
 
 esbuild
   .context({
@@ -57,13 +78,14 @@ esbuild
     inject: ["./esbuild.injecthelper.mjs"],
     format: "cjs",
     // watch: !prod, // no longer valid in esbuild 0.17
-    target: "es2016",
+    target: "es2020",
     logLevel: "info",
     sourcemap: prod ? false : "inline",
     treeShaking: true,
     minify: prod,
-    outfile: "main.js",
+    outfile: outfile,
     define: {
+      __REMOTELY_SAVE_S3_ONLY__: s3Only ? "true" : "false",
       "global.DEFAULT_DROPBOX_APP_KEY": `"${DEFAULT_DROPBOX_APP_KEY}"`,
       "global.DEFAULT_ONEDRIVE_CLIENT_ID": `"${DEFAULT_ONEDRIVE_CLIENT_ID}"`,
       "global.DEFAULT_ONEDRIVE_AUTHORITY": `"${DEFAULT_ONEDRIVE_AUTHORITY}"`,
@@ -90,7 +112,7 @@ esbuild
       // https://github.com/Azure/azure-sdk-for-js/blob/main/sdk/core/core-util/src/checkEnvironment.ts
       "globalThis.process.versions": `undefined`,
     },
-    plugins: [inlineWorkerPlugin()],
+    plugins: [s3OnlyStripPlugin, inlineWorkerPlugin()],
   })
   .then((context) => {
     if (process.argv.includes("--watch")) {

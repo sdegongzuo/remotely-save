@@ -1,9 +1,9 @@
 // biome-ignore lint/suspicious/noShadowRestrictedNames: <explanation>
 import AggregateError from "aggregate-error";
 import cloneDeep from "lodash/cloneDeep";
-import throttle from "lodash/throttle";
-import { FileText, RefreshCcw, RotateCcw, createElement } from "lucide";
+import debounce from "lodash/debounce";
 import {
+  type EventRef,
   Events,
   FileSystemAdapter,
   type Modal,
@@ -11,18 +11,13 @@ import {
   Platform,
   Plugin,
   type Setting,
+  type TAbstractFile,
+  TFile,
   TFolder,
   addIcon,
   requireApiVersion,
   setIcon,
 } from "obsidian";
-import {
-  DEFAULT_PRO_CONFIG,
-  getAndSaveProEmail,
-  getAndSaveProFeatures,
-  sendAuthReq as sendAuthReqPro,
-  setConfigBySuccessfullAuthInplace as setConfigBySuccessfullAuthInplacePro,
-} from "../pro/src/account";
 import {
   COMMAND_CALLBACK_BOX,
   COMMAND_CALLBACK_KOOFR,
@@ -31,38 +26,6 @@ import {
   COMMAND_CALLBACK_PRO,
   COMMAND_CALLBACK_YANDEXDISK,
 } from "../pro/src/baseTypesPro";
-import { DEFAULT_AZUREBLOBSTORAGE_CONFIG } from "../pro/src/fsAzureBlobStorage";
-import {
-  DEFAULT_BOX_CONFIG,
-  FakeFsBox,
-  sendAuthReq as sendAuthReqBox,
-  setConfigBySuccessfullAuthInplace as setConfigBySuccessfullAuthInplaceBox,
-} from "../pro/src/fsBox";
-import { DEFAULT_GOOGLEDRIVE_CONFIG } from "../pro/src/fsGoogleDrive";
-import {
-  DEFAULT_KOOFR_CONFIG,
-  sendAuthReq as sendAuthReqKoofr,
-  setConfigBySuccessfullAuthInplace as setConfigBySuccessfullAuthInplaceKoofr,
-} from "../pro/src/fsKoofr";
-import {
-  type AccessCodeResponseSuccessfulType as AccessCodeResponseSuccessfulTypeOnedriveFull,
-  DEFAULT_ONEDRIVEFULL_CONFIG,
-  sendAuthReq as sendAuthReqOnedriveFull,
-  setConfigBySuccessfullAuthInplace as setConfigBySuccessfullAuthInplaceOnedriveFull,
-} from "../pro/src/fsOnedriveFull";
-import {
-  type AuthAllowFirstRes as AuthAllowFirstResPCloud,
-  DEFAULT_PCLOUD_CONFIG,
-  generateAuthUrl as generateAuthUrlPCloud,
-  sendAuthReq as sendAuthReqPCloud,
-  setConfigBySuccessfullAuthInplace as setConfigBySuccessfullAuthInplacePCloud,
-} from "../pro/src/fsPCloud";
-import {
-  DEFAULT_YANDEXDISK_CONFIG,
-  sendAuthReq as sendAuthReqYandexDisk,
-  setConfigBySuccessfullAuthInplace as setConfigBySuccessfullAuthInplaceYandexDisk,
-} from "../pro/src/fsYandexDisk";
-import { syncer } from "../pro/src/sync";
 import type {
   RemotelySavePluginSettings,
   SyncTriggerSourceType,
@@ -75,27 +38,25 @@ import {
 } from "./baseTypes";
 import { API_VER_ENSURE_REQURL_OK } from "./baseTypesObs";
 import { messyConfigToNormal, normalConfigToMessy } from "./configPersist";
-import { exportVaultSyncPlansToFiles } from "./debugMode";
 import {
+  DEFAULT_AZUREBLOBSTORAGE_CONFIG,
+  DEFAULT_BOX_CONFIG,
   DEFAULT_DROPBOX_CONFIG,
-  sendAuthReq as sendAuthReqDropbox,
-  setConfigBySuccessfullAuthInplace as setConfigBySuccessfullAuthInplaceDropbox,
-} from "./fsDropbox";
-import { FakeFsEncrypt } from "./fsEncrypt";
-import { getClient } from "./fsGetter";
-import { FakeFsLocal } from "./fsLocal";
-import {
-  type AccessCodeResponseSuccessfulType as AccessCodeResponseSuccessfulTypeOnedrive,
+  DEFAULT_GOOGLEDRIVE_CONFIG,
+  DEFAULT_KOOFR_CONFIG,
+  DEFAULT_ONEDRIVEFULL_CONFIG,
   DEFAULT_ONEDRIVE_CONFIG,
-  sendAuthReq as sendAuthReqOnedrive,
-  setConfigBySuccessfullAuthInplace as setConfigBySuccessfullAuthInplaceOnedrive,
-} from "./fsOnedrive";
-import { DEFAULT_S3_CONFIG } from "./fsS3";
-import { DEFAULT_WEBDAV_CONFIG } from "./fsWebdav";
-import { DEFAULT_WEBDIS_CONFIG } from "./fsWebdis";
+  DEFAULT_PCLOUD_CONFIG,
+  DEFAULT_PROFILER_CONFIG,
+  DEFAULT_PRO_CONFIG,
+  DEFAULT_S3_CONFIG,
+  DEFAULT_WEBDAV_CONFIG,
+  DEFAULT_WEBDIS_CONFIG,
+  DEFAULT_YANDEXDISK_CONFIG,
+} from "./defaultConfigs";
+import { getClient } from "./fsGetter";
 import { I18n } from "./i18n";
 import type { LangTypeAndAuto, TransItemType } from "./i18n";
-import { importQrCodeUri } from "./importExport";
 import {
   type InternalDBs,
   clearAllLoggerOutputRecords,
@@ -105,12 +66,12 @@ import {
   prepareDBs,
   upsertLastFailedSyncTimeByVault,
   upsertLastSuccessSyncTimeByVault,
-  upsertPluginVersionByVault,
 } from "./localdb";
 import { changeMobileStatusBar } from "./misc";
-import { DEFAULT_PROFILER_CONFIG, Profiler } from "./profiler";
-import { RemotelySaveSettingTab } from "./settings";
-import { SyncAlgoV3Modal } from "./syncAlgoV3Notice";
+import type { Profiler } from "./profiler";
+import { RemotelySaveSettingTab } from "./settingsTab";
+
+declare const __REMOTELY_SAVE_S3_ONLY__: boolean | undefined;
 
 const DEFAULT_SETTINGS: RemotelySavePluginSettings = {
   s3: DEFAULT_S3_CONFIG,
@@ -168,27 +129,15 @@ const iconNameSyncWait = `remotely-save-sync-wait`;
 const iconNameSyncRunning = `remotely-save-sync-running`;
 const iconNameLogs = `remotely-save-logs`;
 
-const getIconSvg = () => {
-  const iconSvgSyncWait = createElement(RotateCcw);
-  iconSvgSyncWait.setAttribute("width", "100");
-  iconSvgSyncWait.setAttribute("height", "100");
-  const iconSvgSyncRunning = createElement(RefreshCcw);
-  iconSvgSyncRunning.setAttribute("width", "100");
-  iconSvgSyncRunning.setAttribute("height", "100");
-  const iconSvgLogs = createElement(FileText);
-  iconSvgLogs.setAttribute("width", "100");
-  iconSvgLogs.setAttribute("height", "100");
-  const res = {
-    iconSvgSyncWait: iconSvgSyncWait.outerHTML,
-    iconSvgSyncRunning: iconSvgSyncRunning.outerHTML,
-    iconSvgLogs: iconSvgLogs.outerHTML,
-  };
+const ICON_SVG_SYNC_WAIT = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>`;
+const ICON_SVG_SYNC_RUNNING = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`;
+const ICON_SVG_LOGS = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>`;
 
-  iconSvgSyncWait.empty();
-  iconSvgSyncRunning.empty();
-  iconSvgLogs.empty();
-  return res;
-};
+const getIconSvg = () => ({
+  iconSvgSyncWait: ICON_SVG_SYNC_WAIT,
+  iconSvgSyncRunning: ICON_SVG_SYNC_RUNNING,
+  iconSvgLogs: ICON_SVG_LOGS,
+});
 
 const getStatusBarShortMsgFromSyncSource = (
   t: (x: TransItemType, vars?: any) => string,
@@ -224,22 +173,130 @@ export default class RemotelySavePlugin extends Plugin {
   currSyncMsg?: string;
   syncRibbon?: HTMLElement;
   autoRunIntervalID?: number;
+  initRunTimeoutID?: number;
   syncOnSaveIntervalID?: number;
+  debouncedSyncOnSave?: ReturnType<typeof debounce>;
+  syncOnSaveVaultEventRefs: EventRef[] = [];
+  syncOnSaveDoneEventRef?: EventRef;
   i18n!: I18n;
   vaultRandomID!: string;
+  private dbReadyPromise?: Promise<void>;
+  private isUnloaded = false;
   debugServerTemp?: string;
   syncEvent?: Events;
   appContainerObserver?: MutationObserver;
 
+  async ensureDBReady(): Promise<void> {
+    if (
+      this.db !== undefined &&
+      this.vaultRandomID !== undefined &&
+      this.vaultRandomID !== ""
+    ) {
+      return;
+    }
+    if (this.dbReadyPromise === undefined) {
+      const p = (async () => {
+        const profileID = this.getCurrProfileID();
+        const vaultRandomIDFromOldConfigFile =
+          await this.getVaultRandomIDFromOldConfigFile();
+        const vaultBasePath = this.getVaultBasePath();
+        await this.prepareDBAndVaultRandomID(
+          vaultBasePath,
+          vaultRandomIDFromOldConfigFile,
+          profileID
+        );
+      })().catch((err) => {
+        this.dbReadyPromise = undefined;
+        throw err;
+      });
+      this.dbReadyPromise = p;
+    }
+    await this.dbReadyPromise;
+  }
+
+  private async _initDeferredStartup(): Promise<void> {
+    if (this.isUnloaded) {
+      return;
+    }
+    // Check OAuth expiry without blocking onload
+    await this.checkIfOauthExpires();
+    if (this.isUnloaded) {
+      return;
+    }
+    this.tryToAddIgnoreFile();
+    try {
+      await this.ensureDBReady();
+    } catch (err: any) {
+      console.error("Failed to initialize internal DB:", err);
+      new Notice(
+        err?.message ?? "error of prepareDBAndVaultRandomID",
+        10 * 1000
+      );
+      return;
+    }
+    if (this.isUnloaded) {
+      return;
+    }
+    if (this.statusBarElement !== undefined && !this.isSyncing) {
+      this.updateLastSyncMsg(
+        undefined,
+        "not_syncing",
+        await getLastSuccessSyncTimeByVault(this.db, this.vaultRandomID),
+        await getLastFailedSyncTimeByVault(this.db, this.vaultRandomID)
+      );
+    }
+    this.enableAutoClearOutputToDBHistIfSet();
+    this.enableAutoClearSyncPlanHist();
+  }
+
   async syncRun(triggerSource: SyncTriggerSourceType = "manual") {
+    const t = (x: TransItemType, vars?: any) => {
+      return this.i18n.t(x, vars);
+    };
+
+    const getNotice = (
+      s: SyncTriggerSourceType,
+      msg: string,
+      timeout?: number
+    ) => {
+      if (s === "manual" || s === "dry") {
+        new Notice(msg, timeout);
+      }
+    };
+
+    if (this.isSyncing) {
+      getNotice(
+        triggerSource,
+        t("syncrun_alreadyrunning", {
+          pluginName: this.manifest.name,
+          syncStatus: "running",
+          newTriggerSource: triggerSource,
+        })
+      );
+
+      if (this.currSyncMsg !== undefined && this.currSyncMsg !== "") {
+        getNotice(triggerSource, this.currSyncMsg);
+      }
+      return;
+    }
+
+    await this.ensureDBReady();
+
     let profiler: Profiler | undefined = undefined;
     if (this.settings.profiler?.enable ?? false) {
-      profiler = new Profiler(
+      const { Profiler: ProfilerCtor } =
+        require("./profiler") as typeof import("./profiler");
+      profiler = new ProfilerCtor(
         undefined,
         this.settings.profiler?.enablePrinting ?? false,
         this.settings.profiler?.recordSize ?? false
       );
     }
+    const { FakeFsLocal } = require("./fsLocal") as typeof import("./fsLocal");
+    const { FakeFsEncrypt } =
+      require("./fsEncrypt") as typeof import("./fsEncrypt");
+    const { syncer } =
+      require("../pro/src/sync") as typeof import("../pro/src/sync");
     const fsLocal = new FakeFsLocal(
       this.app.vault,
       this.settings.syncConfigDir ?? false,
@@ -260,10 +317,6 @@ export default class RemotelySavePlugin extends Plugin {
       this.settings.encryptionMethod ?? "rclone-base64"
     );
 
-    const t = (x: TransItemType, vars?: any) => {
-      return this.i18n.t(x, vars);
-    };
-
     const profileID = this.getCurrProfileID();
 
     const getProtectError = (
@@ -281,16 +334,6 @@ export default class RemotelySavePlugin extends Plugin {
         percent,
       });
       return res;
-    };
-
-    const getNotice = (
-      s: SyncTriggerSourceType,
-      msg: string,
-      timeout?: number
-    ) => {
-      if (s === "manual" || s === "dry") {
-        new Notice(msg, timeout);
-      }
     };
 
     const notifyFunc = async (s: SyncTriggerSourceType, step: number) => {
@@ -467,54 +510,42 @@ export default class RemotelySavePlugin extends Plugin {
       );
     };
 
-    if (this.isSyncing) {
-      getNotice(
-        triggerSource,
-        t("syncrun_alreadyrunning", {
-          pluginName: this.manifest.name,
-          syncStatus: "running",
-          newTriggerSource: triggerSource,
-        })
-      );
-
-      if (this.currSyncMsg !== undefined && this.currSyncMsg !== "") {
-        getNotice(triggerSource, this.currSyncMsg);
-      }
-      return;
-    }
-
     const configSaver = async () => await this.saveSettings();
 
-    await syncer(
-      fsLocal,
-      fsRemote,
-      fsEncrypt,
-      profiler,
-      this.db,
-      triggerSource,
-      profileID,
-      this.vaultRandomID,
-      this.app.vault.configDir,
-      this.settings,
-      this.manifest.version,
-      configSaver,
-      getProtectError,
-      markIsSyncingFunc,
-      notifyFunc,
-      errNotifyFunc,
-      ribboonFunc,
-      statusBarFunc,
-      callbackSyncProcess
-    );
-
-    fsEncrypt.closeResources();
-    (profiler as Profiler | undefined)?.clear();
+    try {
+      await syncer(
+        fsLocal,
+        fsRemote,
+        fsEncrypt,
+        profiler,
+        this.db,
+        triggerSource,
+        profileID,
+        this.vaultRandomID,
+        this.app.vault.configDir,
+        this.settings,
+        this.manifest.version,
+        configSaver,
+        getProtectError,
+        markIsSyncingFunc,
+        notifyFunc,
+        errNotifyFunc,
+        ribboonFunc,
+        statusBarFunc,
+        callbackSyncProcess
+      );
+    } finally {
+      fsEncrypt.closeResources();
+      (profiler as Profiler | undefined)?.clear();
+      this.isSyncing = false;
+    }
 
     this.syncEvent?.trigger("SYNC_DONE");
   }
 
   async onload() {
     console.info(`loading plugin ${this.manifest.id}`);
+    this.isUnloaded = false;
 
     const { iconSvgSyncWait, iconSvgSyncRunning, iconSvgLogs } = getIconSvg();
 
@@ -538,9 +569,6 @@ export default class RemotelySavePlugin extends Plugin {
 
     await this.loadSettings();
 
-    // MUST after loadSettings and before prepareDB
-    const profileID: string = this.getCurrProfileID();
-
     // lang should be load early, but after settings
     this.i18n = new I18n(this.settings.lang!, async (lang: LangTypeAndAuto) => {
       this.settings.lang = lang;
@@ -550,41 +578,17 @@ export default class RemotelySavePlugin extends Plugin {
       return this.i18n.t(x, vars);
     };
 
-    await this.checkIfOauthExpires();
-
-    // MUST before prepareDB()
-    // And, it's also possible to be an empty string,
-    // which means the vaultRandomID is read from db later!
-    const vaultRandomIDFromOldConfigFile =
-      await this.getVaultRandomIDFromOldConfigFile();
-
-    // no need to await this
-    this.tryToAddIgnoreFile();
-
-    const vaultBasePath = this.getVaultBasePath();
-
-    try {
-      await this.prepareDBAndVaultRandomID(
-        vaultBasePath,
-        vaultRandomIDFromOldConfigFile,
-        profileID
-      );
-    } catch (err: any) {
-      new Notice(
-        err?.message ?? "error of prepareDBAndVaultRandomID",
-        10 * 1000
-      );
-      throw err;
-    }
-
-    // must AFTER preparing DB
-    this.enableAutoClearOutputToDBHistIfSet();
-
-    // must AFTER preparing DB
-    this.enableAutoClearSyncPlanHist();
+    // Defer DB initialization, OAuth expiry check, .gitignore check, status bar
+    // hydration, and history cleanup until workspace layout is ready so plugin
+    // startup is never blocked on IndexedDB or filesystem writes.
+    this.app.workspace.onLayoutReady(() => {
+      void this._initDeferredStartup();
+    });
 
     this.registerObsidianProtocolHandler(COMMAND_URI, async (inputParams) => {
       // console.debug(inputParams);
+      const { importQrCodeUri } =
+        require("./importExport") as typeof import("./importExport");
       const parsed = importQrCodeUri(inputParams, this.app.vault.getName());
       if (parsed.status === "error") {
         new Notice(parsed.message);
@@ -612,561 +616,423 @@ export default class RemotelySavePlugin extends Plugin {
       }
     );
 
-    this.registerObsidianProtocolHandler(
-      COMMAND_CALLBACK_DROPBOX,
-      async (inputParams) => {
-        if (
-          inputParams.code !== undefined &&
-          this.oauth2Info?.verifier !== undefined
-        ) {
-          if (this.oauth2Info.helperModal !== undefined) {
-            const k = this.oauth2Info.helperModal.contentEl;
-            k.empty();
+    if (
+      !(
+        typeof __REMOTELY_SAVE_S3_ONLY__ !== "undefined" &&
+        __REMOTELY_SAVE_S3_ONLY__
+      )
+    ) {
+      this.registerObsidianProtocolHandler(
+        COMMAND_CALLBACK_DROPBOX,
+        async (inputParams) => {
+          if (
+            inputParams.code !== undefined &&
+            this.oauth2Info?.verifier !== undefined
+          ) {
+            if (this.oauth2Info.helperModal === undefined) {
+              new Notice(t("protocol_dropbox_no_modal"));
+              return;
+            }
+            this._updateOAuth2ModalStatus(t("protocol_dropbox_connecting"));
 
-            t("protocol_dropbox_connecting")
-              .split("\n")
-              .forEach((val) => {
-                k.createEl("p", {
-                  text: val,
-                });
-              });
+            const {
+              sendAuthReq: sendAuthReqDropbox,
+              setConfigBySuccessfullAuthInplace:
+                setConfigBySuccessfullAuthInplaceDropbox,
+            } = require("./fsDropbox") as typeof import("./fsDropbox");
+
+            const authRes = await sendAuthReqDropbox(
+              this.settings.dropbox.clientID,
+              this.oauth2Info.verifier,
+              inputParams.code,
+              async (e: any) => {
+                new Notice(t("protocol_dropbox_connect_fail"));
+                new Notice(`${e}`);
+                throw e;
+              }
+            );
+
+            setConfigBySuccessfullAuthInplaceDropbox(
+              this.settings.dropbox,
+              authRes!,
+              () => this.saveSettings()
+            );
+
+            const client = getClient(
+              this.settings,
+              this.app.vault.getName(),
+              () => this.saveSettings()
+            );
+            const username = await client.getUserDisplayName();
+            this.settings.dropbox.username = username;
+            await this.saveSettings();
+
+            new Notice(
+              t("protocol_dropbox_connect_succ", {
+                username: username,
+              })
+            );
+
+            this._finishOAuth2UI({
+              authHideClass: "dropbox-auth-button-hide",
+              authShouldHide: this.settings.dropbox.username !== "",
+              revokeHideClass: "dropbox-revoke-auth-button-hide",
+              revokeShouldHide: this.settings.dropbox.username === "",
+              revokeDesc: t("protocol_dropbox_connect_succ_revoke", {
+                username: this.settings.dropbox.username,
+              }),
+            });
           } else {
-            new Notice(t("protocol_dropbox_no_modal"));
-            return;
+            new Notice(t("protocol_dropbox_connect_fail"));
+            throw Error(
+              t("protocol_dropbox_connect_unknown", {
+                params: JSON.stringify(inputParams),
+              })
+            );
           }
+        }
+      );
 
-          const authRes = await sendAuthReqDropbox(
-            this.settings.dropbox.clientID,
-            this.oauth2Info.verifier,
+      this.registerObsidianProtocolHandler(
+        COMMAND_CALLBACK_ONEDRIVE,
+        async (inputParams) => {
+          if (
+            inputParams.code !== undefined &&
+            this.oauth2Info?.verifier !== undefined
+          ) {
+            this._updateOAuth2ModalStatus(t("protocol_onedrive_connecting"));
+
+            const {
+              sendAuthReq: sendAuthReqOnedrive,
+              setConfigBySuccessfullAuthInplace:
+                setConfigBySuccessfullAuthInplaceOnedrive,
+            } = require("./fsOnedrive") as typeof import("./fsOnedrive");
+
+            const rsp = await sendAuthReqOnedrive(
+              this.settings.onedrive.clientID,
+              this.settings.onedrive.authority,
+              inputParams.code,
+              this.oauth2Info.verifier,
+              async (e: any) => {
+                new Notice(t("protocol_onedrive_connect_fail"));
+                new Notice(`${e}`);
+                throw e;
+              }
+            );
+
+            if (rsp === undefined || (rsp as any).error !== undefined) {
+              new Notice(`${JSON.stringify(rsp)}`);
+              throw Error(`${JSON.stringify(rsp)}`);
+            }
+
+            setConfigBySuccessfullAuthInplaceOnedrive(
+              this.settings.onedrive,
+              rsp as any,
+              () => this.saveSettings()
+            );
+
+            const client = getClient(
+              this.settings,
+              this.app.vault.getName(),
+              () => this.saveSettings()
+            );
+            this.settings.onedrive.username = await client.getUserDisplayName();
+            await this.saveSettings();
+
+            this._finishOAuth2UI({
+              authHideClass: "onedrive-auth-button-hide",
+              authShouldHide: this.settings.onedrive.username !== "",
+              revokeHideClass: "onedrive-revoke-auth-button-hide",
+              revokeShouldHide: this.settings.onedrive.username === "",
+              revokeDesc: t("protocol_onedrive_connect_succ_revoke", {
+                username: this.settings.onedrive.username,
+              }),
+            });
+          } else {
+            new Notice(t("protocol_onedrive_connect_fail"));
+            throw Error(
+              t("protocol_onedrive_connect_unknown", {
+                params: JSON.stringify(inputParams),
+              })
+            );
+          }
+        }
+      );
+
+      this.registerObsidianProtocolHandler(
+        COMMAND_CALLBACK_ONEDRIVEFULL,
+        async (inputParams) => {
+          if (
+            inputParams.code !== undefined &&
+            this.oauth2Info?.verifier !== undefined
+          ) {
+            this._updateOAuth2ModalStatus(
+              t("protocol_onedrivefull_connecting")
+            );
+
+            const {
+              sendAuthReq: sendAuthReqOnedriveFull,
+              setConfigBySuccessfullAuthInplace:
+                setConfigBySuccessfullAuthInplaceOnedriveFull,
+            } =
+              require("../pro/src/fsOnedriveFull") as typeof import("../pro/src/fsOnedriveFull");
+
+            const rsp = await sendAuthReqOnedriveFull(
+              this.settings.onedrivefull.clientID,
+              this.settings.onedrivefull.authority,
+              inputParams.code,
+              this.oauth2Info.verifier,
+              async (e: any) => {
+                new Notice(t("protocol_onedrivefull_connect_fail"));
+                new Notice(`${e}`);
+                throw e;
+              }
+            );
+
+            if (rsp === undefined || (rsp as any).error !== undefined) {
+              new Notice(`${JSON.stringify(rsp)}`);
+              throw Error(`${JSON.stringify(rsp)}`);
+            }
+
+            setConfigBySuccessfullAuthInplaceOnedriveFull(
+              this.settings.onedrivefull,
+              rsp as any,
+              () => this.saveSettings()
+            );
+
+            const client = getClient(
+              this.settings,
+              this.app.vault.getName(),
+              () => this.saveSettings()
+            );
+            this.settings.onedrivefull.username =
+              await client.getUserDisplayName();
+            await this.saveSettings();
+
+            this._finishOAuth2UI({
+              authHideClass: "onedrivefull-auth-button-hide",
+              authShouldHide: this.settings.onedrivefull.username !== "",
+              revokeHideClass: "onedrivefull-revoke-auth-button-hide",
+              revokeShouldHide: this.settings.onedrivefull.username === "",
+              revokeDesc: t("protocol_onedrivefull_connect_succ_revoke", {
+                username: this.settings.onedrivefull.username,
+              }),
+            });
+          } else {
+            new Notice(t("protocol_onedrivefull_connect_fail"));
+            throw Error(
+              t("protocol_onedrivefull_connect_unknown", {
+                params: JSON.stringify(inputParams),
+              })
+            );
+          }
+        }
+      );
+
+      this.registerObsidianProtocolHandler(
+        COMMAND_CALLBACK_PRO,
+        async (inputParams) => {
+          this._updateOAuth2ModalStatus(t("protocol_pro_connecting"));
+
+          const {
+            getAndSaveProEmail,
+            getAndSaveProFeatures,
+            sendAuthReq: sendAuthReqPro,
+            setConfigBySuccessfullAuthInplace:
+              setConfigBySuccessfullAuthInplacePro,
+          } = require("../pro/src/account") as typeof import("../pro/src/account");
+
+          const authRes = await sendAuthReqPro(
+            this.oauth2Info.verifier || "verifier",
             inputParams.code,
             async (e: any) => {
-              new Notice(t("protocol_dropbox_connect_fail"));
+              new Notice(t("protocol_pro_connect_fail"));
               new Notice(`${e}`);
               throw e;
             }
           );
 
-          const self = this;
-          setConfigBySuccessfullAuthInplaceDropbox(
-            this.settings.dropbox,
+          await setConfigBySuccessfullAuthInplacePro(
+            this.settings.pro!,
+            authRes,
+            () => this.saveSettings()
+          );
+
+          await getAndSaveProFeatures(
+            this.settings.pro!,
+            this.manifest.version,
+            () => this.saveSettings()
+          );
+
+          await getAndSaveProEmail(
+            this.settings.pro!,
+            this.manifest.version,
+            () => this.saveSettings()
+          );
+
+          this._finishOAuth2UI({
+            authHideClass: "pro-auth-button-hide",
+            authShouldHide: this.settings.pro?.refreshToken !== "",
+            revokeHideClass: "pro-revoke-auth-button-hide",
+            revokeShouldHide: this.settings.pro?.email === "",
+            revokeDesc: t("protocol_pro_connect_succ_revoke", {
+              email: this.settings.pro?.email,
+            }),
+          });
+        }
+      );
+
+      this.registerObsidianProtocolHandler(
+        COMMAND_CALLBACK_BOX,
+        async (inputParams) => {
+          this._updateOAuth2ModalStatus(t("protocol_box_connecting"));
+
+          const {
+            sendAuthReq: sendAuthReqBox,
+            setConfigBySuccessfullAuthInplace:
+              setConfigBySuccessfullAuthInplaceBox,
+          } = require("../pro/src/fsBox") as typeof import("../pro/src/fsBox");
+
+          const authRes = await sendAuthReqBox(
+            inputParams.code,
+            async (e: any) => {
+              new Notice(t("protocol_box_connect_fail"));
+              new Notice(`${e}`);
+              throw e;
+            }
+          );
+
+          await setConfigBySuccessfullAuthInplaceBox(
+            this.settings.box!,
+            authRes,
+            () => this.saveSettings()
+          );
+
+          this._finishOAuth2UI({
+            authHideClass: "box-auth-button-hide",
+            authShouldHide: this.settings.box?.refreshToken !== "",
+            revokeHideClass: "box-revoke-auth-button-hide",
+            revokeShouldHide: this.settings.box?.refreshToken === "",
+            revokeDesc: t("protocol_box_connect_succ_revoke"),
+          });
+        }
+      );
+
+      this.registerObsidianProtocolHandler(
+        COMMAND_CALLBACK_PCLOUD,
+        async (inputParams) => {
+          this._updateOAuth2ModalStatus(t("protocol_pcloud_connecting"));
+
+          const {
+            sendAuthReq: sendAuthReqPCloud,
+            setConfigBySuccessfullAuthInplace:
+              setConfigBySuccessfullAuthInplacePCloud,
+          } =
+            require("../pro/src/fsPCloud") as typeof import("../pro/src/fsPCloud");
+
+          const authRes = await sendAuthReqPCloud(
+            inputParams.hostname,
+            inputParams.code,
+            async (e: any) => {
+              new Notice(t("protocol_pcloud_connect_fail"));
+              new Notice(`${e}`);
+              throw e;
+            }
+          );
+
+          await setConfigBySuccessfullAuthInplacePCloud(
+            this.settings.pcloud!,
+            inputParams as any,
+            authRes,
+            () => this.saveSettings()
+          );
+
+          this._finishOAuth2UI({
+            authHideClass: "pcloud-auth-button-hide",
+            authShouldHide: this.settings.pcloud?.accessToken !== "",
+            revokeHideClass: "pcloud-revoke-auth-button-hide",
+            revokeShouldHide: this.settings.pcloud?.accessToken === "",
+            revokeDesc: t("protocol_pcloud_connect_succ_revoke"),
+          });
+        }
+      );
+
+      this.registerObsidianProtocolHandler(
+        COMMAND_CALLBACK_YANDEXDISK,
+        async (inputParams) => {
+          this._updateOAuth2ModalStatus(t("protocol_yandexdisk_connecting"));
+
+          const {
+            sendAuthReq: sendAuthReqYandexDisk,
+            setConfigBySuccessfullAuthInplace:
+              setConfigBySuccessfullAuthInplaceYandexDisk,
+          } =
+            require("../pro/src/fsYandexDisk") as typeof import("../pro/src/fsYandexDisk");
+
+          const authRes = await sendAuthReqYandexDisk(
+            inputParams.code,
+            async (e: any) => {
+              new Notice(t("protocol_yandexdisk_connect_fail"));
+              new Notice(`${e}`);
+              throw e;
+            }
+          );
+
+          await setConfigBySuccessfullAuthInplaceYandexDisk(
+            this.settings.yandexdisk!,
+            authRes,
+            () => this.saveSettings()
+          );
+
+          this._finishOAuth2UI({
+            authHideClass: "yandexdisk-auth-button-hide",
+            authShouldHide: this.settings.yandexdisk?.refreshToken !== "",
+            revokeHideClass: "yandexdisk-revoke-auth-button-hide",
+            revokeShouldHide: this.settings.yandexdisk?.refreshToken === "",
+            revokeDesc: t("protocol_yandexdisk_connect_succ_revoke"),
+          });
+        }
+      );
+
+      this.registerObsidianProtocolHandler(
+        COMMAND_CALLBACK_KOOFR,
+        async (inputParams) => {
+          this._updateOAuth2ModalStatus(t("protocol_koofr_connecting"));
+
+          const {
+            sendAuthReq: sendAuthReqKoofr,
+            setConfigBySuccessfullAuthInplace:
+              setConfigBySuccessfullAuthInplaceKoofr,
+          } =
+            require("../pro/src/fsKoofr") as typeof import("../pro/src/fsKoofr");
+
+          const authRes = await sendAuthReqKoofr(
+            this.settings.koofr.api,
+            inputParams.code,
+            async (e: any) => {
+              new Notice(t("protocol_koofr_connect_fail"));
+              new Notice(`${e}`);
+              throw e;
+            },
+            true
+          );
+
+          await setConfigBySuccessfullAuthInplaceKoofr(
+            this.settings.koofr!,
             authRes!,
-            () => self.saveSettings()
+            () => this.saveSettings()
           );
 
-          const client = getClient(
-            this.settings,
-            this.app.vault.getName(),
-            () => self.saveSettings()
-          );
-          const username = await client.getUserDisplayName();
-          this.settings.dropbox.username = username;
-          await this.saveSettings();
-
-          new Notice(
-            t("protocol_dropbox_connect_succ", {
-              username: username,
-            })
-          );
-
-          this.oauth2Info.verifier = ""; // reset it
-          this.oauth2Info.helperModal?.close(); // close it
-          this.oauth2Info.helperModal = undefined;
-
-          this.oauth2Info.authDiv?.toggleClass(
-            "dropbox-auth-button-hide",
-            this.settings.dropbox.username !== ""
-          );
-          this.oauth2Info.authDiv = undefined;
-
-          this.oauth2Info.revokeAuthSetting?.setDesc(
-            t("protocol_dropbox_connect_succ_revoke", {
-              username: this.settings.dropbox.username,
-            })
-          );
-          this.oauth2Info.revokeAuthSetting = undefined;
-          this.oauth2Info.revokeDiv?.toggleClass(
-            "dropbox-revoke-auth-button-hide",
-            this.settings.dropbox.username === ""
-          );
-          this.oauth2Info.revokeDiv = undefined;
-        } else {
-          new Notice(t("protocol_dropbox_connect_fail"));
-          throw Error(
-            t("protocol_dropbox_connect_unknown", {
-              params: JSON.stringify(inputParams),
-            })
-          );
+          this._finishOAuth2UI({
+            authHideClass: "koofr-auth-button-hide",
+            authShouldHide: this.settings.koofr?.refreshToken !== "",
+            revokeHideClass: "koofr-revoke-auth-button-hide",
+            revokeShouldHide: this.settings.koofr?.refreshToken === "",
+            revokeDesc: t("protocol_koofr_connect_succ_revoke"),
+          });
         }
-      }
-    );
-
-    this.registerObsidianProtocolHandler(
-      COMMAND_CALLBACK_ONEDRIVE,
-      async (inputParams) => {
-        if (
-          inputParams.code !== undefined &&
-          this.oauth2Info?.verifier !== undefined
-        ) {
-          if (this.oauth2Info.helperModal !== undefined) {
-            const k = this.oauth2Info.helperModal.contentEl;
-            k.empty();
-
-            t("protocol_onedrive_connecting")
-              .split("\n")
-              .forEach((val) => {
-                k.createEl("p", {
-                  text: val,
-                });
-              });
-          }
-
-          const rsp = await sendAuthReqOnedrive(
-            this.settings.onedrive.clientID,
-            this.settings.onedrive.authority,
-            inputParams.code,
-            this.oauth2Info.verifier,
-            async (e: any) => {
-              new Notice(t("protocol_onedrive_connect_fail"));
-              new Notice(`${e}`);
-              return; // throw?
-            }
-          );
-
-          if ((rsp as any).error !== undefined) {
-            new Notice(`${JSON.stringify(rsp)}`);
-            throw Error(`${JSON.stringify(rsp)}`);
-          }
-
-          const self = this;
-          setConfigBySuccessfullAuthInplaceOnedrive(
-            this.settings.onedrive,
-            rsp as AccessCodeResponseSuccessfulTypeOnedrive,
-            () => self.saveSettings()
-          );
-
-          const client = getClient(
-            this.settings,
-            this.app.vault.getName(),
-            () => self.saveSettings()
-          );
-          this.settings.onedrive.username = await client.getUserDisplayName();
-          await this.saveSettings();
-
-          this.oauth2Info.verifier = ""; // reset it
-          this.oauth2Info.helperModal?.close(); // close it
-          this.oauth2Info.helperModal = undefined;
-
-          this.oauth2Info.authDiv?.toggleClass(
-            "onedrive-auth-button-hide",
-            this.settings.onedrive.username !== ""
-          );
-          this.oauth2Info.authDiv = undefined;
-
-          this.oauth2Info.revokeAuthSetting?.setDesc(
-            t("protocol_onedrive_connect_succ_revoke", {
-              username: this.settings.onedrive.username,
-            })
-          );
-          this.oauth2Info.revokeAuthSetting = undefined;
-          this.oauth2Info.revokeDiv?.toggleClass(
-            "onedrive-revoke-auth-button-hide",
-            this.settings.onedrive.username === ""
-          );
-          this.oauth2Info.revokeDiv = undefined;
-        } else {
-          new Notice(t("protocol_onedrive_connect_fail"));
-          throw Error(
-            t("protocol_onedrive_connect_unknown", {
-              params: JSON.stringify(inputParams),
-            })
-          );
-        }
-      }
-    );
-
-    this.registerObsidianProtocolHandler(
-      COMMAND_CALLBACK_ONEDRIVEFULL,
-      async (inputParams) => {
-        if (
-          inputParams.code !== undefined &&
-          this.oauth2Info?.verifier !== undefined
-        ) {
-          if (this.oauth2Info.helperModal !== undefined) {
-            const k = this.oauth2Info.helperModal.contentEl;
-            k.empty();
-
-            t("protocol_onedrivefull_connecting")
-              .split("\n")
-              .forEach((val) => {
-                k.createEl("p", {
-                  text: val,
-                });
-              });
-          }
-
-          const rsp = await sendAuthReqOnedriveFull(
-            this.settings.onedrivefull.clientID,
-            this.settings.onedrivefull.authority,
-            inputParams.code,
-            this.oauth2Info.verifier,
-            async (e: any) => {
-              new Notice(t("protocol_onedrivefull_connect_fail"));
-              new Notice(`${e}`);
-              return; // throw?
-            }
-          );
-
-          if ((rsp as any).error !== undefined) {
-            new Notice(`${JSON.stringify(rsp)}`);
-            throw Error(`${JSON.stringify(rsp)}`);
-          }
-
-          const self = this;
-          setConfigBySuccessfullAuthInplaceOnedriveFull(
-            this.settings.onedrivefull,
-            rsp as AccessCodeResponseSuccessfulTypeOnedriveFull,
-            () => self.saveSettings()
-          );
-
-          const client = getClient(
-            this.settings,
-            this.app.vault.getName(),
-            () => self.saveSettings()
-          );
-          this.settings.onedrivefull.username =
-            await client.getUserDisplayName();
-          await this.saveSettings();
-
-          this.oauth2Info.verifier = ""; // reset it
-          this.oauth2Info.helperModal?.close(); // close it
-          this.oauth2Info.helperModal = undefined;
-
-          this.oauth2Info.authDiv?.toggleClass(
-            "onedrivefull-auth-button-hide",
-            this.settings.onedrivefull.username !== ""
-          );
-          this.oauth2Info.authDiv = undefined;
-
-          this.oauth2Info.revokeAuthSetting?.setDesc(
-            t("protocol_onedrivefull_connect_succ_revoke", {
-              username: this.settings.onedrivefull.username,
-            })
-          );
-          this.oauth2Info.revokeAuthSetting = undefined;
-          this.oauth2Info.revokeDiv?.toggleClass(
-            "onedrivefull-revoke-auth-button-hide",
-            this.settings.onedrivefull.username === ""
-          );
-          this.oauth2Info.revokeDiv = undefined;
-        } else {
-          new Notice(t("protocol_onedrivefull_connect_fail"));
-          throw Error(
-            t("protocol_onedrivefull_connect_unknown", {
-              params: JSON.stringify(inputParams),
-            })
-          );
-        }
-      }
-    );
-
-    this.registerObsidianProtocolHandler(
-      COMMAND_CALLBACK_PRO,
-      async (inputParams) => {
-        if (this.oauth2Info.helperModal !== undefined) {
-          const k = this.oauth2Info.helperModal.contentEl;
-          k.empty();
-
-          t("protocol_pro_connecting")
-            .split("\n")
-            .forEach((val) => {
-              k.createEl("p", {
-                text: val,
-              });
-            });
-        }
-
-        console.debug(inputParams);
-        const authRes = await sendAuthReqPro(
-          this.oauth2Info.verifier || "verifier",
-          inputParams.code,
-          async (e: any) => {
-            new Notice(t("protocol_pro_connect_fail"));
-            new Notice(`${e}`);
-            throw e;
-          }
-        );
-        console.debug(authRes);
-
-        const self = this;
-        await setConfigBySuccessfullAuthInplacePro(
-          this.settings.pro!,
-          authRes,
-          () => self.saveSettings()
-        );
-
-        await getAndSaveProFeatures(
-          this.settings.pro!,
-          this.manifest.version,
-          () => self.saveSettings()
-        );
-
-        await getAndSaveProEmail(
-          this.settings.pro!,
-          this.manifest.version,
-          () => self.saveSettings()
-        );
-
-        this.oauth2Info.verifier = ""; // reset it
-        this.oauth2Info.helperModal?.close(); // close it
-        this.oauth2Info.helperModal = undefined;
-
-        this.oauth2Info.authDiv?.toggleClass(
-          "pro-auth-button-hide",
-          this.settings.pro?.refreshToken !== ""
-        );
-        this.oauth2Info.authDiv = undefined;
-
-        this.oauth2Info.revokeAuthSetting?.setDesc(
-          t("protocol_pro_connect_succ_revoke", {
-            email: this.settings.pro?.email,
-          })
-        );
-        this.oauth2Info.revokeAuthSetting = undefined;
-        this.oauth2Info.revokeDiv?.toggleClass(
-          "pro-revoke-auth-button-hide",
-          this.settings.pro?.email === ""
-        );
-        this.oauth2Info.revokeDiv = undefined;
-      }
-    );
-
-    this.registerObsidianProtocolHandler(
-      COMMAND_CALLBACK_BOX,
-      async (inputParams) => {
-        if (this.oauth2Info.helperModal !== undefined) {
-          const k = this.oauth2Info.helperModal.contentEl;
-          k.empty();
-
-          t("protocol_box_connecting")
-            .split("\n")
-            .forEach((val) => {
-              k.createEl("p", {
-                text: val,
-              });
-            });
-        }
-
-        console.debug(inputParams);
-        const authRes = await sendAuthReqBox(
-          inputParams.code,
-          async (e: any) => {
-            new Notice(t("protocol_box_connect_fail"));
-            new Notice(`${e}`);
-            throw e;
-          }
-        );
-        console.debug(authRes);
-
-        const self = this;
-        await setConfigBySuccessfullAuthInplaceBox(
-          this.settings.box!,
-          authRes,
-          () => self.saveSettings()
-        );
-
-        this.oauth2Info.verifier = ""; // reset it
-        this.oauth2Info.helperModal?.close(); // close it
-        this.oauth2Info.helperModal = undefined;
-
-        this.oauth2Info.authDiv?.toggleClass(
-          "box-auth-button-hide",
-          this.settings.box?.refreshToken !== ""
-        );
-        this.oauth2Info.authDiv = undefined;
-
-        this.oauth2Info.revokeAuthSetting?.setDesc(
-          t("protocol_box_connect_succ_revoke")
-        );
-        this.oauth2Info.revokeAuthSetting = undefined;
-        this.oauth2Info.revokeDiv?.toggleClass(
-          "box-revoke-auth-button-hide",
-          this.settings.box?.refreshToken === ""
-        );
-        this.oauth2Info.revokeDiv = undefined;
-      }
-    );
-
-    this.registerObsidianProtocolHandler(
-      COMMAND_CALLBACK_PCLOUD,
-      async (inputParams) => {
-        if (this.oauth2Info.helperModal !== undefined) {
-          const k = this.oauth2Info.helperModal.contentEl;
-          k.empty();
-
-          t("protocol_pcloud_connecting")
-            .split("\n")
-            .forEach((val) => {
-              k.createEl("p", {
-                text: val,
-              });
-            });
-        }
-
-        console.debug(inputParams);
-        const authRes = await sendAuthReqPCloud(
-          inputParams.hostname,
-          inputParams.code,
-          async (e: any) => {
-            new Notice(t("protocol_pcloud_connect_fail"));
-            new Notice(`${e}`);
-            throw e;
-          }
-        );
-        console.debug(authRes);
-
-        const self = this;
-        await setConfigBySuccessfullAuthInplacePCloud(
-          this.settings.pcloud!,
-          inputParams as unknown as AuthAllowFirstResPCloud,
-          authRes,
-          () => self.saveSettings()
-        );
-
-        this.oauth2Info.verifier = ""; // reset it
-        this.oauth2Info.helperModal?.close(); // close it
-        this.oauth2Info.helperModal = undefined;
-
-        this.oauth2Info.authDiv?.toggleClass(
-          "pcloud-auth-button-hide",
-          this.settings.pcloud?.accessToken !== ""
-        );
-        this.oauth2Info.authDiv = undefined;
-
-        this.oauth2Info.revokeAuthSetting?.setDesc(
-          t("protocol_pcloud_connect_succ_revoke")
-        );
-        this.oauth2Info.revokeAuthSetting = undefined;
-        this.oauth2Info.revokeDiv?.toggleClass(
-          "pcloud-revoke-auth-button-hide",
-          this.settings.pcloud?.accessToken === ""
-        );
-        this.oauth2Info.revokeDiv = undefined;
-      }
-    );
-
-    this.registerObsidianProtocolHandler(
-      COMMAND_CALLBACK_YANDEXDISK,
-      async (inputParams) => {
-        if (this.oauth2Info.helperModal !== undefined) {
-          const k = this.oauth2Info.helperModal.contentEl;
-          k.empty();
-
-          t("protocol_yandexdisk_connecting")
-            .split("\n")
-            .forEach((val) => {
-              k.createEl("p", {
-                text: val,
-              });
-            });
-        }
-
-        console.debug(inputParams);
-        const authRes = await sendAuthReqYandexDisk(
-          inputParams.code,
-          async (e: any) => {
-            new Notice(t("protocol_yandexdisk_connect_fail"));
-            new Notice(`${e}`);
-            throw e;
-          }
-        );
-        console.debug(authRes);
-
-        const self = this;
-        await setConfigBySuccessfullAuthInplaceYandexDisk(
-          this.settings.yandexdisk!,
-          authRes,
-          () => self.saveSettings()
-        );
-
-        this.oauth2Info.verifier = ""; // reset it
-        this.oauth2Info.helperModal?.close(); // close it
-        this.oauth2Info.helperModal = undefined;
-
-        this.oauth2Info.authDiv?.toggleClass(
-          "yandexdisk-auth-button-hide",
-          this.settings.yandexdisk?.refreshToken !== ""
-        );
-        this.oauth2Info.authDiv = undefined;
-
-        this.oauth2Info.revokeAuthSetting?.setDesc(
-          t("protocol_yandexdisk_connect_succ_revoke")
-        );
-        this.oauth2Info.revokeAuthSetting = undefined;
-        this.oauth2Info.revokeDiv?.toggleClass(
-          "yandexdisk-revoke-auth-button-hide",
-          this.settings.yandexdisk?.refreshToken === ""
-        );
-        this.oauth2Info.revokeDiv = undefined;
-      }
-    );
-
-    this.registerObsidianProtocolHandler(
-      COMMAND_CALLBACK_KOOFR,
-      async (inputParams) => {
-        if (this.oauth2Info.helperModal !== undefined) {
-          const k = this.oauth2Info.helperModal.contentEl;
-          k.empty();
-
-          t("protocol_koofr_connecting")
-            .split("\n")
-            .forEach((val) => {
-              k.createEl("p", {
-                text: val,
-              });
-            });
-        }
-
-        console.debug(inputParams);
-        const authRes = await sendAuthReqKoofr(
-          this.settings.koofr.api,
-          inputParams.code,
-          async (e: any) => {
-            new Notice(t("protocol_koofr_connect_fail"));
-            new Notice(`${e}`);
-            throw e;
-          },
-          true
-        );
-        console.debug(authRes);
-
-        const self = this;
-        await setConfigBySuccessfullAuthInplaceKoofr(
-          this.settings.koofr!,
-          authRes!,
-          () => self.saveSettings()
-        );
-
-        this.oauth2Info.verifier = ""; // reset it
-        this.oauth2Info.helperModal?.close(); // close it
-        this.oauth2Info.helperModal = undefined;
-
-        this.oauth2Info.authDiv?.toggleClass(
-          "koofr-auth-button-hide",
-          this.settings.koofr?.refreshToken !== ""
-        );
-        this.oauth2Info.authDiv = undefined;
-
-        this.oauth2Info.revokeAuthSetting?.setDesc(
-          t("protocol_koofr_connect_succ_revoke")
-        );
-        this.oauth2Info.revokeAuthSetting = undefined;
-        this.oauth2Info.revokeDiv?.toggleClass(
-          "koofr-revoke-auth-button-hide",
-          this.settings.koofr?.refreshToken === ""
-        );
-        this.oauth2Info.revokeDiv = undefined;
-      }
-    );
+      );
+    }
 
     this.syncRibbon = this.addRibbonIcon(
       iconNameSyncWait,
@@ -1186,18 +1052,10 @@ export default class RemotelySavePlugin extends Plugin {
       this.statusBarElement = statusBarItem.createEl("span");
       this.statusBarElement.setAttribute("data-tooltip-position", "top");
 
-      if (!this.isSyncing) {
-        this.updateLastSyncMsg(
-          undefined,
-          "not_syncing",
-          await getLastSuccessSyncTimeByVault(this.db, this.vaultRandomID),
-          await getLastFailedSyncTimeByVault(this.db, this.vaultRandomID)
-        );
-      }
-      // update statusbar text every 30 seconds
+      // Hydrated once _initDeferredStartup() finishes DB init; refreshed every 30s.
       this.registerInterval(
         window.setInterval(async () => {
-          if (!this.isSyncing) {
+          if (!this.isSyncing && this.db !== undefined && this.vaultRandomID) {
             this.updateLastSyncMsg(
               undefined,
               "not_syncing",
@@ -1232,6 +1090,9 @@ export default class RemotelySavePlugin extends Plugin {
       name: t("command_exportsyncplans_1_only_change"),
       icon: iconNameLogs,
       callback: async () => {
+        await this.ensureDBReady();
+        const { exportVaultSyncPlansToFiles } =
+          require("./debugMode") as typeof import("./debugMode");
         await exportVaultSyncPlansToFiles(
           this.db,
           this.app.vault,
@@ -1248,6 +1109,9 @@ export default class RemotelySavePlugin extends Plugin {
       name: t("command_exportsyncplans_1"),
       icon: iconNameLogs,
       callback: async () => {
+        await this.ensureDBReady();
+        const { exportVaultSyncPlansToFiles } =
+          require("./debugMode") as typeof import("./debugMode");
         await exportVaultSyncPlansToFiles(
           this.db,
           this.app.vault,
@@ -1264,6 +1128,9 @@ export default class RemotelySavePlugin extends Plugin {
       name: t("command_exportsyncplans_5"),
       icon: iconNameLogs,
       callback: async () => {
+        await this.ensureDBReady();
+        const { exportVaultSyncPlansToFiles } =
+          require("./debugMode") as typeof import("./debugMode");
         await exportVaultSyncPlansToFiles(
           this.db,
           this.app.vault,
@@ -1280,6 +1147,9 @@ export default class RemotelySavePlugin extends Plugin {
       name: t("command_exportsyncplans_all"),
       icon: iconNameLogs,
       callback: async () => {
+        await this.ensureDBReady();
+        const { exportVaultSyncPlansToFiles } =
+          require("./debugMode") as typeof import("./debugMode");
         await exportVaultSyncPlansToFiles(
           this.db,
           this.app.vault,
@@ -1300,6 +1170,8 @@ export default class RemotelySavePlugin extends Plugin {
     this.enableCheckingFileStat();
 
     if (!this.settings.agreeToUseSyncV3) {
+      const { SyncAlgoV3Modal } =
+        require("./syncAlgoV3Notice") as typeof import("./syncAlgoV3Notice");
       const syncAlgoV3Modal = new SyncAlgoV3Modal(this.app, this);
       syncAlgoV3Modal.open();
     } else {
@@ -1307,18 +1179,21 @@ export default class RemotelySavePlugin extends Plugin {
       this.enableInitSyncIfSet();
       this.toggleSyncOnSaveIfSet();
     }
-
-    // compare versions and read new versions
-    const { oldVersion } = await upsertPluginVersionByVault(
-      this.db,
-      this.vaultRandomID,
-      this.manifest.version
-    );
   }
 
   async onunload() {
     console.info(`unloading plugin ${this.manifest.id}`);
+    this.isUnloaded = true;
     this.syncRibbon = undefined;
+    this._clearSyncOnSaveListeners();
+    if (this.initRunTimeoutID !== undefined) {
+      window.clearTimeout(this.initRunTimeoutID);
+      this.initRunTimeoutID = undefined;
+    }
+    if (this.autoRunIntervalID !== undefined) {
+      window.clearInterval(this.autoRunIntervalID);
+      this.autoRunIntervalID = undefined;
+    }
     if (this.appContainerObserver !== undefined) {
       this.appContainerObserver.disconnect();
       this.appContainerObserver = undefined;
@@ -1336,45 +1211,74 @@ export default class RemotelySavePlugin extends Plugin {
   }
 
   async loadSettings() {
+    const rawLoaded = await this.loadData();
+    const normalizedLoaded = messyConfigToNormal(rawLoaded);
+    let dirty = rawLoaded === null || rawLoaded === undefined;
+
+    if (!dirty && normalizedLoaded !== undefined && normalizedLoaded !== null) {
+      for (const k of Object.keys(DEFAULT_SETTINGS)) {
+        if (!(k in normalizedLoaded)) {
+          dirty = true;
+          break;
+        }
+      }
+    }
+
     this.settings = Object.assign(
       {},
       cloneDeep(DEFAULT_SETTINGS),
-      messyConfigToNormal(await this.loadData())
+      normalizedLoaded
     );
 
     if (this.settings.syncBookmarks === undefined) {
       this.settings.syncBookmarks = false;
+      dirty = true;
     }
 
     if (this.settings.dropbox.clientID === "") {
-      this.settings.dropbox.clientID = DEFAULT_SETTINGS.dropbox.clientID;
+      if (DEFAULT_SETTINGS.dropbox.clientID !== "") {
+        this.settings.dropbox.clientID = DEFAULT_SETTINGS.dropbox.clientID;
+        dirty = true;
+      }
     }
     if (this.settings.dropbox.remoteBaseDir === undefined) {
       this.settings.dropbox.remoteBaseDir = "";
+      dirty = true;
     }
 
     if (this.settings.onedrive.clientID === "") {
-      this.settings.onedrive.clientID = DEFAULT_SETTINGS.onedrive.clientID;
+      if (DEFAULT_SETTINGS.onedrive.clientID !== "") {
+        this.settings.onedrive.clientID = DEFAULT_SETTINGS.onedrive.clientID;
+        dirty = true;
+      }
     }
     if (this.settings.onedrive.authority === "") {
-      this.settings.onedrive.authority = DEFAULT_SETTINGS.onedrive.authority;
+      if (DEFAULT_SETTINGS.onedrive.authority !== "") {
+        this.settings.onedrive.authority = DEFAULT_SETTINGS.onedrive.authority;
+        dirty = true;
+      }
     }
     if (this.settings.onedrive.remoteBaseDir === undefined) {
       this.settings.onedrive.remoteBaseDir = "";
+      dirty = true;
     }
     if (this.settings.onedrive.emptyFile === undefined) {
       this.settings.onedrive.emptyFile = "skip";
+      dirty = true;
     }
     if (this.settings.onedrive.kind === undefined) {
       this.settings.onedrive.kind = "onedrive";
+      dirty = true;
     }
 
     if (this.settings.onedrivefull === undefined) {
-      this.settings.onedrivefull = DEFAULT_ONEDRIVEFULL_CONFIG;
+      this.settings.onedrivefull = cloneDeep(DEFAULT_ONEDRIVEFULL_CONFIG);
+      dirty = true;
     }
 
     if (this.settings.webdav.manualRecursive === undefined) {
       this.settings.webdav.manualRecursive = true;
+      dirty = true;
     }
     if (
       this.settings.webdav.depth === undefined ||
@@ -1386,72 +1290,98 @@ export default class RemotelySavePlugin extends Plugin {
       // auto is deprecated as of 20240116
       this.settings.webdav.depth = "manual_1";
       this.settings.webdav.manualRecursive = true;
+      dirty = true;
     }
     if (this.settings.webdav.remoteBaseDir === undefined) {
       this.settings.webdav.remoteBaseDir = "";
+      dirty = true;
     }
     if (this.settings.webdav.customHeaders === undefined) {
       this.settings.webdav.customHeaders = "";
+      dirty = true;
     }
     if (this.settings.s3.partsConcurrency === undefined) {
       this.settings.s3.partsConcurrency = 20;
+      dirty = true;
     }
     if (this.settings.s3.forcePathStyle === undefined) {
       this.settings.s3.forcePathStyle = false;
+      dirty = true;
     }
     if (this.settings.s3.remotePrefix === undefined) {
       this.settings.s3.remotePrefix = "";
+      dirty = true;
     }
     if (this.settings.s3.useAccurateMTime === undefined) {
       // it causes money, so disable it by default
       this.settings.s3.useAccurateMTime = false;
+      dirty = true;
     }
     if (this.settings.s3.generateFolderObject === undefined) {
       this.settings.s3.generateFolderObject = false;
+      dirty = true;
     }
     if (this.settings.ignorePaths === undefined) {
       this.settings.ignorePaths = [];
+      dirty = true;
     }
     if (this.settings.onlyAllowPaths === undefined) {
       this.settings.onlyAllowPaths = [];
+      dirty = true;
     }
     if (this.settings.enableStatusBarInfo === undefined) {
       this.settings.enableStatusBarInfo = true;
+      dirty = true;
     }
     if (this.settings.syncOnSaveAfterMilliseconds === undefined) {
       this.settings.syncOnSaveAfterMilliseconds = -1;
+      dirty = true;
     }
     if (this.settings.deleteToWhere === undefined) {
       this.settings.deleteToWhere = "system";
+      dirty = true;
     }
-    this.settings.logToDB = false; // deprecated as of 20240113
+    if (this.settings.logToDB !== false) {
+      this.settings.logToDB = false; // deprecated as of 20240113
+      dirty = true;
+    }
 
     if (requireApiVersion(API_VER_ENSURE_REQURL_OK)) {
-      this.settings.s3.bypassCorsLocally = true; // deprecated as of 20240113
+      if (this.settings.s3.bypassCorsLocally !== true) {
+        this.settings.s3.bypassCorsLocally = true; // deprecated as of 20240113
+        dirty = true;
+      }
     }
 
     if (this.settings.agreeToUseSyncV3 === undefined) {
       this.settings.agreeToUseSyncV3 = false;
+      dirty = true;
     }
     if (this.settings.conflictAction === undefined) {
       this.settings.conflictAction = "keep_newer";
+      dirty = true;
     }
     if (this.settings.howToCleanEmptyFolder === undefined) {
       this.settings.howToCleanEmptyFolder = "clean_both";
+      dirty = true;
     }
     if (this.settings.protectModifyPercentage === undefined) {
       this.settings.protectModifyPercentage = 50;
+      dirty = true;
     }
     if (this.settings.syncDirection === undefined) {
       this.settings.syncDirection = "bidirectional";
+      dirty = true;
     }
 
     if (this.settings.obfuscateSettingFile === undefined) {
       this.settings.obfuscateSettingFile = true;
+      dirty = true;
     }
 
     if (this.settings.enableMobileStatusBar === undefined) {
       this.settings.enableMobileStatusBar = false;
+      dirty = true;
     }
 
     if (
@@ -1468,46 +1398,66 @@ export default class RemotelySavePlugin extends Plugin {
         // likely to be inherited from the old version
         this.settings.encryptionMethod = "openssl-base64";
       }
+      dirty = true;
     }
 
     if (this.settings.profiler === undefined) {
-      this.settings.profiler = DEFAULT_PROFILER_CONFIG;
+      this.settings.profiler = cloneDeep(DEFAULT_PROFILER_CONFIG);
+      dirty = true;
     }
     if (this.settings.profiler.enable === undefined) {
       this.settings.profiler.enable = false;
+      dirty = true;
     }
     if (this.settings.profiler.enablePrinting === undefined) {
       this.settings.profiler.enablePrinting = false;
+      dirty = true;
     }
     if (this.settings.profiler.recordSize === undefined) {
       this.settings.profiler.recordSize = false;
+      dirty = true;
     }
 
     if (this.settings.googledrive === undefined) {
-      this.settings.googledrive = DEFAULT_GOOGLEDRIVE_CONFIG;
+      this.settings.googledrive = cloneDeep(DEFAULT_GOOGLEDRIVE_CONFIG);
+      dirty = true;
     }
 
     if (this.settings.box === undefined) {
-      this.settings.box = DEFAULT_BOX_CONFIG;
+      this.settings.box = cloneDeep(DEFAULT_BOX_CONFIG);
+      dirty = true;
     }
 
     if (this.settings.pcloud === undefined) {
-      this.settings.pcloud = DEFAULT_PCLOUD_CONFIG;
+      this.settings.pcloud = cloneDeep(DEFAULT_PCLOUD_CONFIG);
+      dirty = true;
     }
 
     if (this.settings.yandexdisk === undefined) {
-      this.settings.yandexdisk = DEFAULT_YANDEXDISK_CONFIG;
+      this.settings.yandexdisk = cloneDeep(DEFAULT_YANDEXDISK_CONFIG);
+      dirty = true;
     }
 
     if (this.settings.koofr === undefined) {
-      this.settings.koofr = DEFAULT_KOOFR_CONFIG;
+      this.settings.koofr = cloneDeep(DEFAULT_KOOFR_CONFIG);
+      dirty = true;
     }
 
     if (this.settings.azureblobstorage === undefined) {
-      this.settings.azureblobstorage = DEFAULT_AZUREBLOBSTORAGE_CONFIG;
+      this.settings.azureblobstorage = cloneDeep(
+        DEFAULT_AZUREBLOBSTORAGE_CONFIG
+      );
+      dirty = true;
     }
 
-    await this.saveSettings();
+    if (this.settings.pro === undefined) {
+      this.settings.pro = cloneDeep(DEFAULT_PRO_CONFIG);
+      dirty = true;
+    }
+
+    if (dirty) {
+      await this.saveSettings();
+    }
   }
 
   async saveSettings() {
@@ -1529,175 +1479,161 @@ export default class RemotelySavePlugin extends Plugin {
     }
   }
 
+  _updateOAuth2ModalStatus(message: string) {
+    if (this.oauth2Info.helperModal === undefined) {
+      return;
+    }
+    const contentEl = this.oauth2Info.helperModal.contentEl;
+    contentEl.empty();
+    for (const line of message.split("\n")) {
+      contentEl.createEl("p", { text: line });
+    }
+  }
+
+  _finishOAuth2UI(opts: {
+    authHideClass: string;
+    authShouldHide: boolean;
+    revokeHideClass: string;
+    revokeShouldHide: boolean;
+    revokeDesc: string;
+  }) {
+    this.oauth2Info.verifier = "";
+    this.oauth2Info.helperModal?.close();
+    this.oauth2Info.helperModal = undefined;
+
+    this.oauth2Info.authDiv?.toggleClass(
+      opts.authHideClass,
+      opts.authShouldHide
+    );
+    this.oauth2Info.authDiv = undefined;
+
+    this.oauth2Info.revokeAuthSetting?.setDesc(opts.revokeDesc);
+    this.oauth2Info.revokeAuthSetting = undefined;
+
+    this.oauth2Info.revokeDiv?.toggleClass(
+      opts.revokeHideClass,
+      opts.revokeShouldHide
+    );
+    this.oauth2Info.revokeDiv = undefined;
+  }
+
   async checkIfOauthExpires() {
     let needSave = false;
     const current = Date.now();
+    const THIRTY_DAYS_MS = 1000 * 60 * 60 * 24 * 30;
 
-    // fullfill old version settings
-    if (
-      this.settings.dropbox.refreshToken !== "" &&
-      this.settings.dropbox.credentialsShouldBeDeletedAtTime === undefined
-    ) {
-      // It has a refreshToken, but not expire time.
-      // Likely to be a setting from old version.
-      // we set it to a month.
-      this.settings.dropbox.credentialsShouldBeDeletedAtTime =
-        current + 1000 * 60 * 60 * 24 * 30;
-      needSave = true;
-    }
-    if (
-      this.settings.onedrive.refreshToken !== "" &&
-      this.settings.onedrive.credentialsShouldBeDeletedAtTime === undefined
-    ) {
-      this.settings.onedrive.credentialsShouldBeDeletedAtTime =
-        current + 1000 * 60 * 60 * 24 * 30;
-      needSave = true;
+    // backfill old version settings missing credentialsShouldBeDeletedAtTime
+    for (const cfg of [this.settings.dropbox, this.settings.onedrive]) {
+      if (
+        cfg.refreshToken !== "" &&
+        cfg.credentialsShouldBeDeletedAtTime === undefined
+      ) {
+        cfg.credentialsShouldBeDeletedAtTime = current + THIRTY_DAYS_MS;
+        needSave = true;
+      }
     }
 
-    // check expired or not
-    let dropboxExpired = false;
-    if (
-      this.settings.dropbox.refreshToken !== "" &&
-      current >= this.settings!.dropbox!.credentialsShouldBeDeletedAtTime!
-    ) {
-      console.warn(`dropbox expired`);
-      dropboxExpired = true;
-      this.settings.dropbox = cloneDeep(DEFAULT_DROPBOX_CONFIG);
-      needSave = true;
-    }
+    const expiryChecks: {
+      label: string;
+      hasToken: () => boolean;
+      getExpireAt: () => number | undefined;
+      reset: () => void;
+    }[] = [
+      {
+        label: "Dropbox",
+        hasToken: () => this.settings.dropbox.refreshToken !== "",
+        getExpireAt: () =>
+          this.settings.dropbox.credentialsShouldBeDeletedAtTime,
+        reset: () => {
+          this.settings.dropbox = cloneDeep(DEFAULT_DROPBOX_CONFIG);
+        },
+      },
+      {
+        label: "OneDrive (App Folder)",
+        hasToken: () => this.settings.onedrive.refreshToken !== "",
+        getExpireAt: () =>
+          this.settings.onedrive.credentialsShouldBeDeletedAtTime,
+        reset: () => {
+          this.settings.onedrive = cloneDeep(DEFAULT_ONEDRIVE_CONFIG);
+        },
+      },
+      {
+        label: "OneDrive (Full)",
+        hasToken: () => this.settings.onedrivefull.refreshToken !== "",
+        getExpireAt: () =>
+          this.settings.onedrivefull.credentialsShouldBeDeletedAtTime,
+        reset: () => {
+          this.settings.onedrivefull = cloneDeep(DEFAULT_ONEDRIVEFULL_CONFIG);
+        },
+      },
+      {
+        label: "Google Drive",
+        hasToken: () => this.settings.googledrive.refreshToken !== "",
+        getExpireAt: () =>
+          this.settings.googledrive.credentialsShouldBeDeletedAtTimeMs,
+        reset: () => {
+          this.settings.googledrive = cloneDeep(DEFAULT_GOOGLEDRIVE_CONFIG);
+        },
+      },
+      {
+        label: "Box",
+        hasToken: () => this.settings.box.refreshToken !== "",
+        getExpireAt: () => this.settings.box.credentialsShouldBeDeletedAtTimeMs,
+        reset: () => {
+          this.settings.box = cloneDeep(DEFAULT_BOX_CONFIG);
+        },
+      },
+      {
+        label: "pCloud",
+        hasToken: () => this.settings.pcloud.accessToken !== "",
+        getExpireAt: () =>
+          this.settings.pcloud.credentialsShouldBeDeletedAtTimeMs,
+        reset: () => {
+          this.settings.pcloud = cloneDeep(DEFAULT_PCLOUD_CONFIG);
+        },
+      },
+      {
+        label: "Yandex Disk",
+        hasToken: () => this.settings.yandexdisk.refreshToken !== "",
+        getExpireAt: () =>
+          this.settings.yandexdisk.credentialsShouldBeDeletedAtTimeMs,
+        reset: () => {
+          this.settings.yandexdisk = cloneDeep(DEFAULT_YANDEXDISK_CONFIG);
+        },
+      },
+      {
+        label: "koofr",
+        hasToken: () => this.settings.koofr.refreshToken !== "",
+        getExpireAt: () =>
+          this.settings.koofr.credentialsShouldBeDeletedAtTimeMs,
+        reset: () => {
+          this.settings.koofr = cloneDeep(DEFAULT_KOOFR_CONFIG);
+        },
+      },
+    ];
 
-    let onedriveExpired = false;
-    if (
-      this.settings.onedrive.refreshToken !== "" &&
-      current >= this.settings!.onedrive!.credentialsShouldBeDeletedAtTime!
-    ) {
-      console.warn(`onedrive expired`);
-      onedriveExpired = true;
-      this.settings.onedrive = cloneDeep(DEFAULT_ONEDRIVE_CONFIG);
-      needSave = true;
-    }
-
-    let onedriveFullExpired = false;
-    if (
-      this.settings.onedrivefull.refreshToken !== "" &&
-      current >= this.settings!.onedrivefull!.credentialsShouldBeDeletedAtTime!
-    ) {
-      console.warn(`onedrive full expired`);
-      onedriveFullExpired = true;
-      this.settings.onedrivefull = cloneDeep(DEFAULT_ONEDRIVEFULL_CONFIG);
-      needSave = true;
-    }
-
-    let googleDriveExpired = false;
-    if (
-      this.settings.googledrive.refreshToken !== "" &&
-      current >= this.settings!.googledrive!.credentialsShouldBeDeletedAtTimeMs!
-    ) {
-      console.warn(`google drive expired`);
-      googleDriveExpired = true;
-      this.settings.googledrive = cloneDeep(DEFAULT_GOOGLEDRIVE_CONFIG);
-      needSave = true;
-    }
-
-    let boxExpired = false;
-    if (
-      this.settings.box.refreshToken !== "" &&
-      current >= this.settings!.box!.credentialsShouldBeDeletedAtTimeMs!
-    ) {
-      console.warn(`box expired`);
-      boxExpired = true;
-      this.settings.box = cloneDeep(DEFAULT_BOX_CONFIG);
-      needSave = true;
-    }
-
-    let pCloudExpired = false;
-    if (
-      this.settings.pcloud.accessToken !== "" &&
-      current >= this.settings!.pcloud!.credentialsShouldBeDeletedAtTimeMs!
-    ) {
-      console.warn(`pcloud expired`);
-      pCloudExpired = true;
-      this.settings.pcloud = cloneDeep(DEFAULT_PCLOUD_CONFIG);
-      needSave = true;
-    }
-
-    let yandexDiskExpired = false;
-    if (
-      this.settings.yandexdisk.refreshToken !== "" &&
-      current >= this.settings!.yandexdisk!.credentialsShouldBeDeletedAtTimeMs!
-    ) {
-      console.warn(`yandex disk expired`);
-      yandexDiskExpired = true;
-      this.settings.yandexdisk = cloneDeep(DEFAULT_YANDEXDISK_CONFIG);
-      needSave = true;
-    }
-
-    let koofrExpired = false;
-    if (
-      this.settings.koofr.refreshToken !== "" &&
-      current >= this.settings!.koofr!.credentialsShouldBeDeletedAtTimeMs!
-    ) {
-      console.warn(`koofr expired`);
-      koofrExpired = true;
-      this.settings.koofr = cloneDeep(DEFAULT_KOOFR_CONFIG);
-      needSave = true;
+    const expiredLabels: string[] = [];
+    for (const item of expiryChecks) {
+      const expireAt = item.getExpireAt();
+      if (item.hasToken() && expireAt !== undefined && current >= expireAt) {
+        console.warn(`${item.label} expired`);
+        expiredLabels.push(item.label);
+        item.reset();
+        needSave = true;
+      }
     }
 
     if (this.settings.pro === undefined) {
       this.settings.pro = cloneDeep(DEFAULT_PRO_CONFIG);
     }
 
-    // save back
     if (needSave) {
       await this.saveSettings();
     }
 
-    // send notice
-    if (dropboxExpired) {
+    for (const label of expiredLabels) {
       new Notice(
-        `${this.manifest.name}: You haven't manually auth Dropbox for many days, you need to re-auth it again.`,
-        6000
-      );
-    }
-    if (onedriveExpired) {
-      new Notice(
-        `${this.manifest.name}: You haven't manually auth OneDrive (App Folder) for many days, you need to re-auth it again.`,
-        6000
-      );
-    }
-    if (onedriveFullExpired) {
-      new Notice(
-        `${this.manifest.name}: You haven't manually auth OneDrive (Full) for many days, you need to re-auth it again.`,
-        6000
-      );
-    }
-    if (googleDriveExpired) {
-      new Notice(
-        `${this.manifest.name}: You haven't manually auth Google Drive for many days, you need to re-auth it again.`,
-        6000
-      );
-    }
-    if (boxExpired) {
-      new Notice(
-        `${this.manifest.name}: You haven't manually auth Box for many days, you need to re-auth it again.`,
-        6000
-      );
-    }
-    if (pCloudExpired) {
-      new Notice(
-        `${this.manifest.name}: You haven't manually auth pCloud for many days, you need to re-auth it again.`,
-        6000
-      );
-    }
-    if (yandexDiskExpired) {
-      new Notice(
-        `${this.manifest.name}: You haven't manually auth Yandex Disk for many days, you need to re-auth it again.`,
-        6000
-      );
-    }
-    if (koofrExpired) {
-      new Notice(
-        `${this.manifest.name}: You haven't manually auth koofr for many days, you need to re-auth it again.`,
+        `${this.manifest.name}: You haven't manually auth ${label} for many days, you need to re-auth it again.`,
         6000
       );
     }
@@ -1777,57 +1713,65 @@ export default class RemotelySavePlugin extends Plugin {
       this.settings.initRunAfterMilliseconds > 0
     ) {
       this.app.workspace.onLayoutReady(() => {
-        window.setTimeout(() => {
+        if (this.initRunTimeoutID !== undefined) {
+          window.clearTimeout(this.initRunTimeoutID);
+        }
+        this.initRunTimeoutID = window.setTimeout(() => {
+          this.initRunTimeoutID = undefined;
           this.syncRun("auto_once_init");
         }, this.settings.initRunAfterMilliseconds);
       });
     }
   }
 
-  async _checkCurrFileModified(caller: "SYNC" | "FILE_CHANGES") {
+  async _checkCurrFileModified(
+    caller: "SYNC" | "FILE_CHANGES",
+    changedFile?: TAbstractFile,
+    forceSync = false
+  ) {
     console.debug(`inside checkCurrFileModified`);
-    const currentFile = this.app.workspace.getActiveFile();
 
-    if (currentFile) {
-      console.debug(`we have currentFile=${currentFile.path}`);
-      // get the last modified time of the current file
-      // if it has modified after lastSuccessSync
-      // then schedule a run for syncOnSaveAfterMilliseconds after it was modified
-      const lastModified = currentFile.stat.mtime;
+    if (caller === "SYNC") {
+      if (this.isSyncing) {
+        this.hasPendingSyncOnSave = true;
+        return;
+      }
+      if (this.hasPendingSyncOnSave) {
+        this.hasPendingSyncOnSave = false;
+        await this.syncRun("auto_sync_on_save");
+      }
+      return;
+    }
+
+    const targetFile = changedFile ?? this.app.workspace.getActiveFile();
+    if (!targetFile && !forceSync) {
+      console.debug(`no targetFile here`);
+      return;
+    }
+
+    let shouldSync = forceSync;
+    if (!shouldSync && targetFile instanceof TFile) {
+      await this.ensureDBReady();
+      const lastModified = targetFile.stat.mtime;
       const lastSuccessSyncMillis = await getLastSuccessSyncTimeByVault(
         this.db,
         this.vaultRandomID
       );
-
       console.debug(
         `lastModified=${lastModified}, lastSuccessSyncMillis=${lastSuccessSyncMillis}`
       );
+      shouldSync = lastModified > (lastSuccessSyncMillis ?? 1);
+    } else if (!shouldSync) {
+      shouldSync = true;
+    }
 
-      if (
-        caller === "SYNC" ||
-        (caller === "FILE_CHANGES" &&
-          lastModified > (lastSuccessSyncMillis ?? 1))
-      ) {
-        console.debug(
-          `so lastModified > lastSuccessSyncMillis or it's called while syncing before`
-        );
-        console.debug(
-          `caller=${caller}, isSyncing=${this.isSyncing}, hasPendingSyncOnSave=${this.hasPendingSyncOnSave}`
-        );
-        if (this.isSyncing) {
-          this.hasPendingSyncOnSave = true;
-          // wait for next event
-          return;
-        } else {
-          if (this.hasPendingSyncOnSave || caller === "FILE_CHANGES") {
-            this.hasPendingSyncOnSave = false;
-            await this.syncRun("auto_sync_on_save");
-          }
-          return;
-        }
+    if (shouldSync) {
+      if (this.isSyncing) {
+        this.hasPendingSyncOnSave = true;
+        return;
       }
-    } else {
-      console.debug(`no currentFile here`);
+      this.hasPendingSyncOnSave = false;
+      await this.syncRun("auto_sync_on_save");
     }
   }
 
@@ -1835,41 +1779,66 @@ export default class RemotelySavePlugin extends Plugin {
     this._checkCurrFileModified("SYNC");
   };
 
-  _syncOnSaveEvent2 = throttle(
-    async () => {
-      await this._checkCurrFileModified("FILE_CHANGES");
-    },
-    1000 * 3,
-    {
-      leading: false,
-      trailing: true,
+  _clearSyncOnSaveListeners() {
+    this.debouncedSyncOnSave?.cancel();
+    this.debouncedSyncOnSave = undefined;
+
+    if (this.syncOnSaveDoneEventRef !== undefined) {
+      this.syncEvent?.offref(this.syncOnSaveDoneEventRef);
+      this.syncOnSaveDoneEventRef = undefined;
     }
-  );
+    for (const ref of this.syncOnSaveVaultEventRefs) {
+      this.app.vault.offref(ref);
+    }
+    this.syncOnSaveVaultEventRefs = [];
+  }
 
   toggleSyncOnSaveIfSet() {
+    this._clearSyncOnSaveListeners();
+
     if (
       this.settings.syncOnSaveAfterMilliseconds !== undefined &&
       this.settings.syncOnSaveAfterMilliseconds !== null &&
       this.settings.syncOnSaveAfterMilliseconds > 0
     ) {
-      this.app.workspace.onLayoutReady(() => {
-        // listen to sync done
-        this.registerEvent(
-          this.syncEvent?.on("SYNC_DONE", this._syncOnSaveEvent1)!
-        );
+      const delayMs = Math.max(this.settings.syncOnSaveAfterMilliseconds, 1000);
+      this.debouncedSyncOnSave = debounce(
+        async (file?: TAbstractFile, forceSync = false) => {
+          await this._checkCurrFileModified("FILE_CHANGES", file, forceSync);
+        },
+        delayMs
+      );
 
-        // listen to current file save changes
-        this.registerEvent(this.app.vault.on("modify", this._syncOnSaveEvent2));
-        this.registerEvent(this.app.vault.on("create", this._syncOnSaveEvent2));
-        this.registerEvent(this.app.vault.on("delete", this._syncOnSaveEvent2));
-        this.registerEvent(this.app.vault.on("rename", this._syncOnSaveEvent2));
+      this.app.workspace.onLayoutReady(() => {
+        if (this.debouncedSyncOnSave === undefined) {
+          return;
+        }
+        // listen to sync done
+        const doneRef = this.syncEvent?.on("SYNC_DONE", this._syncOnSaveEvent1);
+        if (doneRef !== undefined) {
+          this.syncOnSaveDoneEventRef = doneRef;
+          this.registerEvent(doneRef);
+        }
+
+        // listen to vault file changes
+        const onModify = (file: TAbstractFile) => {
+          this.debouncedSyncOnSave?.(file, false);
+        };
+        const onStructuralChange = (file: TAbstractFile) => {
+          this.debouncedSyncOnSave?.(file, true);
+        };
+
+        const refs: EventRef[] = [
+          this.app.vault.on("modify", onModify),
+          this.app.vault.on("create", onStructuralChange),
+          this.app.vault.on("delete", onStructuralChange),
+          this.app.vault.on("rename", onStructuralChange),
+        ];
+        this.syncOnSaveVaultEventRefs = refs;
+        for (const ref of refs) {
+          this.registerEvent(ref);
+        }
       });
-    } else {
-      this.syncEvent?.off("SYNC_DONE", this._syncOnSaveEvent1);
-      this.app.vault.off("modify", this._syncOnSaveEvent2);
-      this.app.vault.off("create", this._syncOnSaveEvent2);
-      this.app.vault.off("delete", this._syncOnSaveEvent2);
-      this.app.vault.off("rename", this._syncOnSaveEvent2);
     }
   }
 
@@ -1899,6 +1868,8 @@ export default class RemotelySavePlugin extends Plugin {
               .setIcon("file-cog")
               .onClick(async () => {
                 const filePath = file.path;
+                const { FakeFsLocal } =
+                  require("./fsLocal") as typeof import("./fsLocal");
                 const fsLocal = new FakeFsLocal(
                   this.app.vault,
                   this.settings.syncConfigDir ?? false,
@@ -2066,29 +2037,31 @@ export default class RemotelySavePlugin extends Plugin {
   enableAutoClearOutputToDBHistIfSet() {
     const initClearOutputToDBHistAfterMilliseconds = 1000 * 30;
 
-    this.app.workspace.onLayoutReady(() => {
-      // init run
-      window.setTimeout(() => {
+    // init run
+    window.setTimeout(() => {
+      if (!this.isUnloaded && this.db !== undefined) {
         clearAllLoggerOutputRecords(this.db);
-      }, initClearOutputToDBHistAfterMilliseconds);
-    });
+      }
+    }, initClearOutputToDBHistAfterMilliseconds);
   }
 
   enableAutoClearSyncPlanHist() {
     const initClearSyncPlanHistAfterMilliseconds = 1000 * 45;
     const autoClearSyncPlanHistAfterMilliseconds = 1000 * 60 * 5;
 
-    this.app.workspace.onLayoutReady(() => {
-      // init run
-      window.setTimeout(() => {
+    // init run
+    window.setTimeout(() => {
+      if (!this.isUnloaded && this.db !== undefined) {
         clearExpiredSyncPlanRecords(this.db);
-      }, initClearSyncPlanHistAfterMilliseconds);
+      }
+    }, initClearSyncPlanHistAfterMilliseconds);
 
-      // scheduled run
-      const intervalID = window.setInterval(() => {
+    // scheduled run
+    const intervalID = window.setInterval(() => {
+      if (!this.isUnloaded && this.db !== undefined) {
         clearExpiredSyncPlanRecords(this.db);
-      }, autoClearSyncPlanHistAfterMilliseconds);
-      this.registerInterval(intervalID);
-    });
+      }
+    }, autoClearSyncPlanHistAfterMilliseconds);
+    this.registerInterval(intervalID);
   }
 }

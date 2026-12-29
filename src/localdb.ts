@@ -180,55 +180,51 @@ const migrateDBs = async (
   throw Error(`not supported internal db changes from ${oldVer} to ${newVer}`);
 };
 
+const createLazyStore = (storeName: string): (() => LocalForage) => {
+  let instance: LocalForage | undefined;
+  return () => {
+    if (instance === undefined) {
+      instance = localforage.createInstance({
+        name: DEFAULT_DB_NAME,
+        storeName,
+      });
+    }
+    return instance;
+  };
+};
+
+export const createLazyInternalDBs = (): InternalDBs => {
+  const stores: Record<keyof InternalDBs, () => LocalForage> = {
+    versionTbl: createLazyStore(DEFAULT_TBL_VERSION),
+    syncPlansTbl: createLazyStore(DEFAULT_SYNC_PLANS_HISTORY),
+    vaultRandomIDMappingTbl: createLazyStore(
+      DEFAULT_TBL_VAULT_RANDOM_ID_MAPPING
+    ),
+    loggerOutputTbl: createLazyStore(DEFAULT_TBL_LOGGER_OUTPUT),
+    simpleKVForMiscTbl: createLazyStore(DEFAULT_TBL_SIMPLE_KV_FOR_MISC),
+    prevSyncRecordsTbl: createLazyStore(DEFAULT_TBL_PREV_SYNC_RECORDS),
+    profilerResultsTbl: createLazyStore(DEFAULT_TBL_PROFILER_RESULTS),
+    fileHistoryTbl: createLazyStore(DEFAULT_TBL_FILE_HISTORY),
+    syncMappingTbl: createLazyStore(DEFAULT_TBL_SYNC_MAPPING),
+    fileContentHistoryTbl: createLazyStore(DEFAULT_TBL_FILE_CONTENT_HISTORY),
+  };
+
+  const db = {} as InternalDBs;
+  for (const key of Object.keys(stores) as (keyof InternalDBs)[]) {
+    Object.defineProperty(db, key, {
+      get: stores[key],
+      enumerable: true,
+    });
+  }
+  return db;
+};
+
 export const prepareDBs = async (
   vaultBasePath: string,
   vaultRandomIDFromOldConfigFile: string,
   profileID: string
 ) => {
-  const db = {
-    versionTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_VERSION,
-    }),
-    syncPlansTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_SYNC_PLANS_HISTORY,
-    }),
-    vaultRandomIDMappingTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_VAULT_RANDOM_ID_MAPPING,
-    }),
-    loggerOutputTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_LOGGER_OUTPUT,
-    }),
-    simpleKVForMiscTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_SIMPLE_KV_FOR_MISC,
-    }),
-    prevSyncRecordsTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_PREV_SYNC_RECORDS,
-    }),
-    profilerResultsTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_PROFILER_RESULTS,
-    }),
-
-    fileHistoryTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_FILE_HISTORY,
-    }),
-    syncMappingTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_SYNC_MAPPING,
-    }),
-
-    fileContentHistoryTbl: localforage.createInstance({
-      name: DEFAULT_DB_NAME,
-      storeName: DEFAULT_TBL_FILE_CONTENT_HISTORY,
-    }),
-  } as InternalDBs;
+  const db = createLazyInternalDBs();
 
   // try to get vaultRandomID firstly
   let vaultRandomID = "";
@@ -294,7 +290,16 @@ export const prepareDBs = async (
   };
 };
 
+const lastSuccessSyncTimeCache = new Map<string, number | null>();
+const lastFailedSyncTimeCache = new Map<string, number | null>();
+
+export const clearSyncTimeCache = () => {
+  lastSuccessSyncTimeCache.clear();
+  lastFailedSyncTimeCache.clear();
+};
+
 export const destroyDBs = async () => {
+  clearSyncTimeCache();
   // await localforage.dropInstance({
   //   name: DEFAULT_DB_NAME,
   // });
@@ -374,7 +379,7 @@ export const insertSyncPlanRecordByVault = async (
     tsFmt: unixTimeToStr(now),
     vaultRandomID: vaultRandomID,
     remoteType: remoteType,
-    syncPlan: JSON.stringify(syncPlan /* directly stringify */, null, 2),
+    syncPlan: JSON.stringify(syncPlan),
   } as SyncPlanRecord;
   await db.syncPlansTbl.setItem(`${vaultRandomID}\t${now}`, record);
 };
@@ -450,15 +455,20 @@ export const getAllPrevSyncRecordsByVaultAndProfile = async (
   vaultRandomID: string,
   profileID: string
 ) => {
-  const res: Entity[] = [];
+  const prefix = `${vaultRandomID}\t${profileID}\t`;
+  const matchingKeys = (await db.prevSyncRecordsTbl.keys()).filter((key) =>
+    key.startsWith(prefix)
+  );
+  if (matchingKeys.length === 0) {
+    return [];
+  }
   const kv: Record<string, Entity | null> =
-    await db.prevSyncRecordsTbl.getItems();
-  for (const key of Object.getOwnPropertyNames(kv)) {
-    if (key.startsWith(`${vaultRandomID}\t${profileID}\t`)) {
-      const val = kv[key];
-      if (val !== null) {
-        res.push(val);
-      }
+    await db.prevSyncRecordsTbl.getItems(matchingKeys);
+  const res: Entity[] = [];
+  for (const key of matchingKeys) {
+    const val = kv[key];
+    if (val !== null && val !== undefined) {
+      res.push(val);
     }
   }
   return res;
@@ -507,6 +517,7 @@ export const upsertLastSuccessSyncTimeByVault = async (
   vaultRandomID: string,
   millis: number
 ) => {
+  lastSuccessSyncTimeCache.set(vaultRandomID, millis);
   await db.simpleKVForMiscTbl.setItem(
     `${vaultRandomID}-lastSuccessSyncMillis`,
     millis
@@ -517,9 +528,14 @@ export const getLastSuccessSyncTimeByVault = async (
   db: InternalDBs,
   vaultRandomID: string
 ) => {
-  return (await db.simpleKVForMiscTbl.getItem(
+  if (lastSuccessSyncTimeCache.has(vaultRandomID)) {
+    return lastSuccessSyncTimeCache.get(vaultRandomID);
+  }
+  const val = (await db.simpleKVForMiscTbl.getItem(
     `${vaultRandomID}-lastSuccessSyncMillis`
   )) as number | null | undefined;
+  lastSuccessSyncTimeCache.set(vaultRandomID, val ?? null);
+  return val;
 };
 
 export const upsertLastFailedSyncTimeByVault = async (
@@ -527,6 +543,7 @@ export const upsertLastFailedSyncTimeByVault = async (
   vaultRandomID: string,
   millis: number
 ) => {
+  lastFailedSyncTimeCache.set(vaultRandomID, millis);
   await db.simpleKVForMiscTbl.setItem(
     `${vaultRandomID}-lastFailedSyncMillis`,
     millis
@@ -537,9 +554,14 @@ export const getLastFailedSyncTimeByVault = async (
   db: InternalDBs,
   vaultRandomID: string
 ) => {
-  return (await db.simpleKVForMiscTbl.getItem(
+  if (lastFailedSyncTimeCache.has(vaultRandomID)) {
+    return lastFailedSyncTimeCache.get(vaultRandomID);
+  }
+  const val = (await db.simpleKVForMiscTbl.getItem(
     `${vaultRandomID}-lastFailedSyncMillis`
   )) as number | null | undefined;
+  lastFailedSyncTimeCache.set(vaultRandomID, val ?? null);
+  return val;
 };
 
 export const upsertPluginVersionByVault = async (

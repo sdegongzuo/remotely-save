@@ -4,7 +4,12 @@ import * as rclone from "./encryptRClone";
 import { isSpecialFolderNameToSkip, isVaildText } from "./misc";
 
 import cloneDeep from "lodash/cloneDeep";
-import { FakeFs } from "./fsAll";
+import PQueue from "p-queue";
+import {
+  FakeFs,
+  type RmBatchResult,
+  type WriteFileConditionOptions,
+} from "./fsAll";
 
 /**
  * quick guess, no actual decryption here
@@ -191,12 +196,21 @@ export class FakeFsEncrypt extends FakeFs {
       this.hasCacheMap = true;
       return res;
     } else {
+      const validEntities: Entity[] = [];
       for (const innerEntity of innerWalkResult) {
         if (isSpecialFolderNameToSkip(innerEntity.keyRaw, [])) {
           continue;
         }
+        validEntities.push(innerEntity);
+      }
 
-        const key = await this._decryptName(innerEntity.keyRaw);
+      const decryptedKeys = await this._decryptNames(
+        validEntities.map((e) => e.keyRaw)
+      );
+
+      for (let i = 0; i < validEntities.length; ++i) {
+        const innerEntity = validEntities[i];
+        const key = decryptedKeys[i];
         const size = key.endsWith("/") ? 0 : undefined;
         res.push({
           key: key,
@@ -208,6 +222,7 @@ export class FakeFsEncrypt extends FakeFs {
           sizeEnc: innerEntity.size!,
           sizeRaw: innerEntity.sizeRaw,
           hash: undefined,
+          etag: innerEntity.etag,
           synthesizedFolder: innerEntity.synthesizedFolder,
         });
 
@@ -241,6 +256,7 @@ export class FakeFsEncrypt extends FakeFs {
         sizeEnc: innerEntity.size!,
         sizeRaw: innerEntity.sizeRaw,
         hash: undefined,
+        etag: innerEntity.etag,
         synthesizedFolder: innerEntity.synthesizedFolder,
       };
     }
@@ -290,6 +306,7 @@ export class FakeFsEncrypt extends FakeFs {
         sizeEnc: innerEntity.size!,
         sizeRaw: innerEntity.sizeRaw,
         hash: undefined,
+        etag: innerEntity.etag,
         synthesizedFolder: innerEntity.synthesizedFolder,
       };
     }
@@ -299,7 +316,8 @@ export class FakeFsEncrypt extends FakeFs {
     key: string,
     content: ArrayBuffer,
     mtime: number,
-    ctime: number
+    ctime: number,
+    options?: WriteFileConditionOptions
   ): Promise<Entity> {
     if (!this.hasCacheMap) {
       throw new Error("You have to build the cacheMap firstly for readFile");
@@ -319,7 +337,8 @@ export class FakeFsEncrypt extends FakeFs {
         keyEnc,
         content,
         mtime,
-        ctime
+        ctime,
+        options
       );
       return copyEntityAndCopyKeyEncSizeEnc(innerEntity);
     } else {
@@ -328,7 +347,8 @@ export class FakeFsEncrypt extends FakeFs {
         keyEnc,
         contentEnc,
         mtime,
-        ctime
+        ctime,
+        options
       );
       return {
         key: key,
@@ -340,6 +360,7 @@ export class FakeFsEncrypt extends FakeFs {
         sizeEnc: innerEntity.size!,
         sizeRaw: innerEntity.sizeRaw,
         hash: undefined,
+        etag: innerEntity.etag,
         synthesizedFolder: innerEntity.synthesizedFolder,
       };
     }
@@ -399,6 +420,65 @@ export class FakeFsEncrypt extends FakeFs {
     return await this.innerFs.rm(keyEnc);
   }
 
+  supportsRmBatch(): boolean {
+    return typeof this.innerFs.rmBatch === "function";
+  }
+
+  async rmBatch(keys: string[]): Promise<RmBatchResult> {
+    if (!this.hasCacheMap) {
+      throw new Error("You have to build the cacheMap firstly for rmBatch");
+    }
+    if (!this.innerFs.rmBatch) {
+      const deleted: string[] = [];
+      const errors: { key: string; message: string }[] = [];
+      for (const k of keys) {
+        try {
+          await this.rm(k);
+          deleted.push(k);
+        } catch (err: any) {
+          errors.push({ key: k, message: err?.message ?? String(err) });
+        }
+      }
+      return { deleted, errors };
+    }
+
+    const encKeys: string[] = [];
+    const encToOrig = new Map<string, string>();
+    const missingErrors: { key: string; message: string }[] = [];
+    for (const key of keys) {
+      const keyEnc = this.cacheMapOrigToEnc[key];
+      if (keyEnc === undefined) {
+        missingErrors.push({
+          key,
+          message: `no encrypted key ${key} before! cannot rm`,
+        });
+        continue;
+      }
+      encKeys.push(keyEnc);
+      encToOrig.set(keyEnc, key);
+    }
+
+    if (encKeys.length === 0) {
+      return { deleted: [], errors: missingErrors };
+    }
+
+    const innerRes = await this.innerFs.rmBatch(encKeys);
+    return {
+      deleted: innerRes.deleted.map((ek) => encToOrig.get(ek) ?? ek),
+      errors: [
+        ...missingErrors,
+        ...innerRes.errors.map((e) => ({
+          key: encToOrig.get(e.key) ?? e.key,
+          message: e.message,
+        })),
+      ],
+    };
+  }
+
+  setPrevSyncHint(prevEntities: Entity[]): void {
+    this.innerFs.setPrevSyncHint?.(prevEntities);
+  }
+
   async checkConnect(callbackFunc?: any): Promise<boolean> {
     return await this.innerFs.checkConnect(callbackFunc);
   }
@@ -442,6 +522,88 @@ export class FakeFsEncrypt extends FakeFs {
       }
     }
     return local;
+  }
+
+  async encryptEntities(inputs: Entity[]): Promise<Entity[]> {
+    if (this.isPasswordEmpty() || inputs.length === 0) {
+      return inputs.map((input) => {
+        if (input.key === undefined) {
+          throw Error(`input ${input.keyRaw} is abnormal without key`);
+        }
+        return copyEntityAndCopyKeyEncSizeEnc(input);
+      });
+    }
+
+    const keysToEncryptSet = new Set<string>();
+    for (const input of inputs) {
+      if (input.key === undefined) {
+        throw Error(`input ${input.keyRaw} is abnormal without key`);
+      }
+      if (input.keyEnc === undefined || input.keyEnc === "") {
+        const cached = this.cacheMapOrigToEnc[input.key];
+        if (cached === undefined || cached === "" || cached === input.key) {
+          keysToEncryptSet.add(input.key);
+        }
+      }
+    }
+
+    if (keysToEncryptSet.size > 0) {
+      const keysToEncrypt = Array.from(keysToEncryptSet);
+      const encryptedKeys = await this._encryptNames(keysToEncrypt);
+      for (let i = 0; i < keysToEncrypt.length; ++i) {
+        this.cacheMapOrigToEnc[keysToEncrypt[i]] = encryptedKeys[i];
+      }
+    }
+
+    const results: Entity[] = new Array(inputs.length);
+    for (let i = 0; i < inputs.length; ++i) {
+      results[i] = await this.encryptEntity(inputs[i]);
+    }
+    return results;
+  }
+
+  async _encryptNames(names: string[]): Promise<string[]> {
+    if (names.length === 0 || this.password === "") {
+      return names;
+    }
+    if (this.method === "rclone-base64") {
+      return await this.cipherRClone!.encryptNamesByCallingWorker(names);
+    }
+    const results: string[] = new Array(names.length);
+    const queue = new PQueue({ concurrency: 5 });
+    const tasks: Promise<void>[] = [];
+    for (let i = 0; i < names.length; ++i) {
+      const idx = i;
+      tasks.push(
+        queue.add(async () => {
+          results[idx] = await this._encryptName(names[idx]);
+        })
+      );
+    }
+    await Promise.all(tasks);
+    return results;
+  }
+
+  async _decryptNames(names: string[]): Promise<string[]> {
+    if (names.length === 0 || this.password === "") {
+      return names;
+    }
+    if (this.method === "rclone-base64") {
+      return await this.cipherRClone!.decryptNamesByCallingWorker(names);
+    }
+    const results: string[] = new Array(names.length);
+    const queue = new PQueue({ concurrency: 5 });
+    const tasks: Promise<void>[] = [];
+    for (let i = 0; i < names.length; ++i) {
+      const idx = i;
+      tasks.push(
+        queue.add(async () => {
+          results[idx] = await this._decryptName(names[idx]);
+        })
+      );
+    }
+    await Promise.all(tasks);
+    return results;
   }
 
   async _encryptContent(content: ArrayBuffer) {

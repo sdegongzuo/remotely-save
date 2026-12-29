@@ -67,8 +67,13 @@ export const encryptArrayBuffer = async (
   )) as ArrayBuffer;
 
   const prefix = new TextEncoder().encode("Salted__");
-
-  const res = new Uint8Array([...prefix, ...salt, ...new Uint8Array(enc)]);
+  const encBytes = new Uint8Array(enc);
+  const res = new Uint8Array(
+    prefix.byteLength + salt.byteLength + encBytes.byteLength
+  );
+  res.set(prefix, 0);
+  res.set(salt, prefix.byteLength);
+  res.set(encBytes, prefix.byteLength + salt.byteLength);
 
   return bufferToArrayBuffer(res);
 };

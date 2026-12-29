@@ -1,15 +1,28 @@
-import merge from "lodash/merge";
 import Mustache from "mustache";
-import { moment } from "obsidian";
 
 import { LANGS as LANGS_PRO } from "../pro/src/langs";
 import { LANGS as LANGS_BASIC } from "./langs";
 
-const LANGS = merge(LANGS_BASIC, LANGS_PRO);
+function getObsidianLocale(): string | undefined {
+  try {
+    const obs = require("obsidian") as typeof import("obsidian");
+    return obs?.moment?.locale?.();
+  } catch {
+    return undefined;
+  }
+}
 
-export type LangType = keyof typeof LANGS;
+export type LangType = keyof typeof LANGS_BASIC;
 export type LangTypeAndAuto = LangType | "auto";
-export type TransItemType = keyof (typeof LANGS)["en"];
+export type TransItemType =
+  | keyof (typeof LANGS_BASIC)["en"]
+  | keyof (typeof LANGS_PRO)["en"];
+
+const LANG_KEYS: Record<string, true> = {
+  en: true,
+  zh_cn: true,
+  zh_tw: true,
+};
 
 export class I18n {
   lang: LangTypeAndAuto;
@@ -26,17 +39,32 @@ export class I18n {
     await this.saveSettingFunc(anotherLang);
   }
 
-  _get(key: TransItemType) {
-    let realLang = this.lang;
-    if (this.lang === "auto" && moment.locale().replace("-", "_") in LANGS) {
-      realLang = moment.locale().replace("-", "_") as LangType;
-    } else {
-      realLang = "en";
+  _resolveLang(): LangType {
+    if (this.lang === "auto") {
+      const locale = getObsidianLocale()?.replace("-", "_");
+      if (locale && locale in LANG_KEYS) {
+        return locale as LangType;
+      }
+      return "en";
     }
+    if (this.lang in LANG_KEYS) {
+      return this.lang;
+    }
+    return "en";
+  }
 
-    const res: string =
-      (LANGS[realLang] as (typeof LANGS)["en"])[key] || LANGS["en"][key] || key;
-    return res;
+  _get(key: TransItemType): string {
+    const realLang = this._resolveLang();
+    const proDict = LANGS_PRO[realLang] as Record<string, string> | undefined;
+    const basicDict = LANGS_BASIC[realLang] as
+      | Record<string, string>
+      | undefined;
+    const proEn = LANGS_PRO.en as Record<string, string>;
+    const basicEn = LANGS_BASIC.en as Record<string, string>;
+
+    return (
+      proDict?.[key] || basicDict?.[key] || proEn[key] || basicEn[key] || key
+    );
   }
 
   t(key: TransItemType, vars?: Record<string, string>) {

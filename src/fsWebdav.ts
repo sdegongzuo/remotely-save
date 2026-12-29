@@ -1,9 +1,6 @@
 import { Buffer } from "buffer";
-import { Queue } from "@fyears/tsqueue";
 import { getReasonPhrase } from "http-status-codes/build/cjs/utils-functions";
-import chunk from "lodash/chunk";
 import cloneDeep from "lodash/cloneDeep";
-import flatten from "lodash/flatten";
 import { Platform, type RequestUrlParam, requestUrl } from "obsidian";
 import type {
   FileStat,
@@ -15,7 +12,12 @@ import type {
 import type { Entity, WebdavConfig } from "./baseTypes";
 import { VALID_REQURL } from "./baseTypesObs";
 import { FakeFs } from "./fsAll";
-import { bufferToArrayBuffer, delay, splitFileSizeToChunkRanges } from "./misc";
+import {
+  bufferToArrayBuffer,
+  delay,
+  splitFileSizeToChunkRanges,
+  walkBreadthFirst,
+} from "./misc";
 
 /**
  * https://stackoverflow.com/questions/32850898/how-to-check-if-a-string-has-any-non-iso-8859-1-characters-with-javascript
@@ -449,53 +451,36 @@ export class FakeFsWebdav extends FakeFs {
     ) {
       // the remote doesn't support infinity propfind,
       // we need to do a bfs here
-      const q = new Queue([`/${this.remoteBaseDir}`]);
-      const CHUNK_SIZE = 10;
-      while (q.length > 0) {
-        const itemsToFetch: string[] = [];
-        while (q.length > 0) {
-          itemsToFetch.push(q.pop()!);
-        }
-        const itemsToFetchChunks = chunk(itemsToFetch, CHUNK_SIZE);
-        // console.debug(itemsToFetchChunks);
-        const subContents = [] as FileStat[];
-        for (const singleChunk of itemsToFetchChunks) {
-          const r = singleChunk.map(async (x) => {
-            let k = (await this.client.getDirectoryContents(x, {
-              deep: false,
-              details: false /* no need for verbose details here */,
-              // TODO: to support .obsidian,
-              // we need to load all files including dot,
-              // anyway to reduce the resources?
-              // glob: "/**" /* avoid dot files by using glob */,
-            })) as FileStat[];
-            k = k.filter((sub) => stripLeadingPath(sub.filename) !== x);
-            return k;
-          });
-          const r3 = await Promise.all(r);
-          for (const r4 of r3) {
-            if (
-              this.webdavConfig.address.includes("jianguoyun.com") &&
-              r4.length >= 749
-            ) {
-              // https://help.jianguoyun.com/?p=2064
-              // no more than 750 per request
-              throw Error(
-                `出错：坚果云 api 有限制，文件列表加载不全。终止同步！`
-              );
+      const CONCURRENCY = 10;
+      const isJianguoyun = this.webdavConfig.address.includes("jianguoyun.com");
+      contents = await walkBreadthFirst<FileStat>(
+        [`/${this.remoteBaseDir}`],
+        CONCURRENCY,
+        async (dir) => {
+          let k = (await this.client.getDirectoryContents(dir, {
+            deep: false,
+            details: false /* no need for verbose details here */,
+          })) as FileStat[];
+          k = k.filter((sub) => stripLeadingPath(sub.filename) !== dir);
+          if (isJianguoyun && k.length >= 749) {
+            // https://help.jianguoyun.com/?p=2064
+            // no more than 750 per request
+            throw Error(
+              `出错：坚果云 api 有限制，文件列表加载不全。终止同步！`
+            );
+          }
+          const nextDirs: string[] = [];
+          for (const f of k) {
+            if (f.type === "directory") {
+              nextDirs.push(stripLeadingPath(f.filename));
             }
           }
-          const r2 = flatten(r3);
-          subContents.push(...r2);
+          return {
+            results: k,
+            nextItems: nextDirs,
+          };
         }
-        for (let i = 0; i < subContents.length; ++i) {
-          const f = subContents[i];
-          contents.push(f);
-          if (f.type === "directory") {
-            q.push(stripLeadingPath(f.filename));
-          }
-        }
-      }
+      );
     } else {
       // the remote supports infinity propfind
       contents = (await this.client.getDirectoryContents(

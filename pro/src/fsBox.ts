@@ -2,9 +2,9 @@ import {
   BoxOAuth,
   OAuthConfig,
 } from "box-typescript-sdk-gen/lib/box/oauth.generated";
-import * as mime from "mime-types";
 import { DEFAULT_CONTENT_TYPE, type Entity } from "../../src/baseTypes";
 import { FakeFs } from "../../src/fsAll";
+import { lookupContentType } from "../../src/mimeTypes";
 import {
   BOX_CLIENT_ID,
   BOX_CLIENT_SECRET,
@@ -20,6 +20,7 @@ import type { FolderFull } from "box-typescript-sdk-gen/lib/schemas/folderFull.g
 import type { Items } from "box-typescript-sdk-gen/lib/schemas/items.generated";
 import PQueue from "p-queue";
 import {
+  createSingleFlight,
   delay,
   getFolderLevels,
   getSha1,
@@ -386,29 +387,35 @@ export class FakeFsBox extends FakeFs {
     }
   }
 
+  refreshSingleFlight = createSingleFlight<string>();
+
   async _getAccessToken() {
     if (this.boxConfig.refreshToken === "") {
       throw Error("The user has not manually auth yet.");
     }
 
-    const ts = Date.now();
-    const comp = this.boxConfig.accessTokenExpiresAtTimeMs > ts;
-    // console.debug(`this.boxConfig.accessTokenExpiresAtTimeMs=${this.boxConfig.accessTokenExpiresAtTimeMs},ts=${ts},comp=${comp}`)
-    if (comp) {
+    if (this.boxConfig.accessTokenExpiresAtTimeMs > Date.now()) {
       return this.boxConfig.accessToken;
     }
 
-    // refresh
-    const k = await sendRefreshTokenReq(this.boxConfig.refreshToken);
-    this.boxConfig.accessToken = k.access_token;
-    this.boxConfig.accessTokenExpiresInMs = k.expires_in * 1000;
-    this.boxConfig.accessTokenExpiresAtTimeMs =
-      ts + k.expires_in * 1000 - 60 * 2 * 1000;
-    this.boxConfig.refreshToken =
-      k.refresh_token || this.boxConfig.refreshToken;
-    await this.saveUpdatedConfigFunc();
-    console.info("Box accessToken updated");
-    return this.boxConfig.accessToken;
+    return await this.refreshSingleFlight(async () => {
+      const ts = Date.now();
+      if (this.boxConfig.accessTokenExpiresAtTimeMs > ts) {
+        return this.boxConfig.accessToken;
+      }
+
+      // refresh
+      const k = await sendRefreshTokenReq(this.boxConfig.refreshToken);
+      this.boxConfig.accessToken = k.access_token;
+      this.boxConfig.accessTokenExpiresInMs = k.expires_in * 1000;
+      this.boxConfig.accessTokenExpiresAtTimeMs =
+        ts + k.expires_in * 1000 - 60 * 2 * 1000;
+      this.boxConfig.refreshToken =
+        k.refresh_token || this.boxConfig.refreshToken;
+      await this.saveUpdatedConfigFunc();
+      console.info("Box accessToken updated");
+      return this.boxConfig.accessToken;
+    });
   }
 
   async walk(): Promise<Entity[]> {
@@ -636,9 +643,7 @@ export class FakeFsBox extends FakeFs {
     const prevCachedEntity: BoxEntity | undefined = this.keyToBoxEntity[key];
     const prevFileID: string | undefined = prevCachedEntity?.id;
 
-    const contentType =
-      mime.contentType(mime.lookup(key) || DEFAULT_CONTENT_TYPE) ||
-      DEFAULT_CONTENT_TYPE;
+    const contentType = lookupContentType(key, DEFAULT_CONTENT_TYPE);
 
     let parentID: string | undefined = undefined;
     let parentFolderPath: string | undefined = undefined;

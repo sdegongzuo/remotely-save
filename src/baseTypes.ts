@@ -63,6 +63,11 @@ export interface S3Config {
   generateFolderObject?: boolean;
 
   /**
+   * Optional optimistic-locking conditional PUT (If-Match / If-None-Match) to prevent silent overwrites.
+   */
+  enableConditionalPut?: boolean;
+
+  /**
    * @deprecated
    */
   bypassCorsLocally?: boolean;

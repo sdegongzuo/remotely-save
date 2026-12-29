@@ -1,7 +1,6 @@
 // biome-ignore lint/suspicious/noShadowRestrictedNames: <explanation>
 import AggregateError from "aggregate-error";
 import PQueue from "p-queue";
-import XRegExp from "xregexp";
 import type {
   ConflictActionType,
   EmptyFolderCleanType,
@@ -13,7 +12,7 @@ import type {
   SyncTriggerSourceType,
 } from "../../src/baseTypes";
 import { copyFile, copyFileOrFolder, copyFolder } from "../../src/copyLogic";
-import type { FakeFs } from "../../src/fsAll";
+import type { FakeFs, WriteFileConditionOptions } from "../../src/fsAll";
 import type { FakeFsEncrypt } from "../../src/fsEncrypt";
 import {
   type InternalDBs,
@@ -29,6 +28,7 @@ import {
 import {
   atWhichLevel,
   checkValidName,
+  compileUnicodeRegex,
   getFolderLevels,
   getParentFolder,
   isHiddenPath,
@@ -37,6 +37,7 @@ import {
   unixTimeToStr,
 } from "../../src/misc";
 import type { Profiler } from "../../src/profiler";
+import { S3HttpError } from "../../src/s3Client";
 import { checkProRunnableAndFixInplace } from "./account";
 import { isMergable, mergeFile, tryDuplicateFile } from "./conflictLogic";
 import {
@@ -147,14 +148,66 @@ interface IsSkipResult {
   finalIsIgnored: boolean;
 }
 
+const compileRegexPatterns = (patterns: (string | RegExp)[] | undefined) => {
+  const compiled: RegExp[] = [];
+  if (patterns === undefined || patterns.length === 0) {
+    return compiled;
+  }
+  for (const r of patterns) {
+    if (typeof r === "string") {
+      if (r.trim() === "") {
+        continue;
+      }
+      compiled.push(compileUnicodeRegex(r));
+    } else {
+      compiled.push(r);
+    }
+  }
+  return compiled;
+};
+
+const normalizeSyncEtag = (etag: string | undefined): string => {
+  if (!etag) {
+    return "";
+  }
+  return etag
+    .trim()
+    .replace(/^W\//i, "")
+    .replace(/^"+|"+$/g, "");
+};
+
+/**
+ * S9: ETag-aware remote-vs-prevSync equality check.
+ * When both prevSync and remote carry non-empty ETags (e.g. S3), an ETag
+ * mismatch guarantees remote changed even if mtime (1s precision) & size match.
+ */
+export const isRemoteEntityEqualPrevSync = (
+  prevSync: Entity | undefined,
+  remote: Entity | undefined
+): boolean => {
+  if (prevSync === undefined || remote === undefined) {
+    return false;
+  }
+  const prevEtag = normalizeSyncEtag(prevSync.etag);
+  const remoteEtag = normalizeSyncEtag(remote.etag);
+  if (prevEtag !== "" && remoteEtag !== "" && prevEtag !== remoteEtag) {
+    return false;
+  }
+  return (
+    (prevSync.mtimeSvr === remote.mtimeCli ||
+      prevSync.mtimeSvr === remote.mtimeSvr) &&
+    prevSync.sizeEnc === remote.sizeEnc
+  );
+};
+
 export const checkIsSkipItemOrNotByName = (
   key: string,
   syncConfigDir: boolean,
   syncBookmarks: boolean,
   syncUnderscoreItems: boolean,
   configDir: string,
-  ignorePaths: string[],
-  onlyAllowPaths: string[]
+  ignorePaths: (string | RegExp)[],
+  onlyAllowPaths: (string | RegExp)[]
 ): IsSkipResult => {
   if (key === undefined) {
     throw Error(`checkIsSkipItemOrNotByName meets undefinded key!`);
@@ -166,13 +219,19 @@ export const checkIsSkipItemOrNotByName = (
   let isExplictlyAllowed = false;
   if (onlyAllowPaths !== undefined && onlyAllowPaths.length > 0) {
     for (const r of onlyAllowPaths) {
-      if (r.trim() === "") {
-        // ignore empty lines
-        continue;
+      let regex: RegExp;
+      if (typeof r === "string") {
+        if (r.trim() === "") {
+          // ignore empty lines
+          continue;
+        }
+        regex = compileUnicodeRegex(r);
+      } else {
+        regex = r;
       }
       enableAllowMode = true; // we really want to check the allow list
 
-      if (XRegExp(r, "A").test(key)) {
+      if (regex.test(key)) {
         isExplictlyAllowed = true;
       }
     }
@@ -190,11 +249,17 @@ export const checkIsSkipItemOrNotByName = (
   let isExplictlyIgnored = false;
   if (ignorePaths !== undefined && ignorePaths.length > 0) {
     for (const r of ignorePaths) {
-      if (r.trim() === "") {
-        // ignore empty lines
-        continue;
+      let regex: RegExp;
+      if (typeof r === "string") {
+        if (r.trim() === "") {
+          // ignore empty lines
+          continue;
+        }
+        regex = compileUnicodeRegex(r);
+      } else {
+        regex = r;
       }
-      if (XRegExp(r, "A").test(key)) {
+      if (regex.test(key)) {
         if (finalIsIgnored === undefined) {
           isExplictlyIgnored = true;
           finalIsIgnored = true;
@@ -381,6 +446,8 @@ const ensembleMixedEnties = async (
   const finalMappings: SyncPlanType = {};
 
   const skipOrNotResults: Record<string, IsSkipResult> = {};
+  const compiledIgnorePaths = compileRegexPatterns(ignorePaths);
+  const compiledOnlyAllowPaths = compileRegexPatterns(onlyAllowPaths);
 
   // remote has to be first
   let remoteMaySkipCountAndNotConfig = 0;
@@ -397,8 +464,8 @@ const ensembleMixedEnties = async (
       syncBookmarks,
       syncUnderscoreItems,
       configDir,
-      ignorePaths,
-      onlyAllowPaths
+      compiledIgnorePaths,
+      compiledOnlyAllowPaths
     );
     skipOrNotResults[key] = skipOrNot;
     if (skipOrNot.finalIsIgnored && !key.startsWith(configDir)) {
@@ -437,7 +504,10 @@ const ensembleMixedEnties = async (
     // TODO: local should also go through a checkIsSkipItemOrNotByName checking beforehand
   } else {
     // normally go through the prevSyncEntityList
-    for (const prevSync of prevSyncEntityList) {
+    const prevSyncFixed = prevSyncEntityList.map((prevSync) =>
+      copyEntityAndFixTimeFormat(prevSync, serviceType)
+    );
+    for (const prevSync of prevSyncFixed) {
       const key = prevSync.key!;
 
       if (!(key in skipOrNotResults)) {
@@ -447,16 +517,16 @@ const ensembleMixedEnties = async (
           syncBookmarks,
           syncUnderscoreItems,
           configDir,
-          ignorePaths,
-          onlyAllowPaths
+          compiledIgnorePaths,
+          compiledOnlyAllowPaths
         );
         skipOrNotResults[key] = skipOrNot;
       }
+    }
 
-      // TODO: abstraction leaking?
-      const prevSyncCopied = await fsEncrypt.encryptEntity(
-        copyEntityAndFixTimeFormat(prevSync, serviceType)
-      );
+    const prevSyncEncrypted = await fsEncrypt.encryptEntities(prevSyncFixed);
+    for (const prevSyncCopied of prevSyncEncrypted) {
+      const key = prevSyncCopied.key!;
       if (finalMappings.hasOwnProperty(key)) {
         finalMappings[key].prevSync = prevSyncCopied;
       } else {
@@ -474,7 +544,10 @@ const ensembleMixedEnties = async (
   // local has to be last
   // because we want to get keyEnc based on the remote
   // (we don't consume prevSync here because it gains no benefit)
-  for (const local of localEntityList) {
+  const localFixed = localEntityList.map((local) =>
+    copyEntityAndFixTimeFormat(local, serviceType)
+  );
+  for (const local of localFixed) {
     const key = local.key!;
 
     if (!(key in skipOrNotResults)) {
@@ -484,25 +557,16 @@ const ensembleMixedEnties = async (
         syncBookmarks,
         syncUnderscoreItems,
         configDir,
-        ignorePaths,
-        onlyAllowPaths
+        compiledIgnorePaths,
+        compiledOnlyAllowPaths
       );
       skipOrNotResults[key] = skipOrNot;
     }
+  }
 
-    // 20240907: users (not on windows) doesn't like it. revert back now.
-    // TODO: platform specific but not introducing obsidian dependency into sync.ts
-    // const checkValidNameResult = checkValidName(key);
-    // if (!checkValidNameResult.result) {
-    //   throw Error(
-    //     `your local folder/file name is invalid: ${checkValidNameResult.reason}`
-    //   );
-    // }
-
-    // TODO: abstraction leaking?
-    const localCopied = await fsEncrypt.encryptEntity(
-      copyEntityAndFixTimeFormat(local, serviceType)
-    );
+  const localEncrypted = await fsEncrypt.encryptEntities(localFixed);
+  for (const localCopied of localEncrypted) {
+    const key = localCopied.key!;
     if (finalMappings.hasOwnProperty(key)) {
       finalMappings[key].local = localCopied;
     } else {
@@ -774,7 +838,14 @@ const getSyncPlanInplace = async (
         mixedEntry.decision = "only_history";
         mixedEntry.change = false;
       } else if (local !== undefined && remote !== undefined) {
+        const remoteEtagChangedFromPrev =
+          prevSync !== undefined &&
+          normalizeSyncEtag(prevSync.etag) !== "" &&
+          normalizeSyncEtag(remote.etag) !== "" &&
+          normalizeSyncEtag(prevSync.etag) !== normalizeSyncEtag(remote.etag);
+
         if (
+          !remoteEtagChangedFromPrev &&
           (local.mtimeCli === remote.mtimeCli ||
             local.mtimeCli === remote.mtimeSvr) &&
           local.sizeEnc === remote.sizeEnc
@@ -790,10 +861,10 @@ const getSyncPlanInplace = async (
           const localEqualPrevSync =
             prevSync?.mtimeCli === local.mtimeCli &&
             prevSync?.sizeEnc === local.sizeEnc;
-          const remoteEqualPrevSync =
-            (prevSync?.mtimeSvr === remote.mtimeCli ||
-              prevSync?.mtimeSvr === remote.mtimeSvr) &&
-            prevSync?.sizeEnc === remote.sizeEnc;
+          const remoteEqualPrevSync = isRemoteEntityEqualPrevSync(
+            prevSync,
+            remote
+          );
 
           if (localEqualPrevSync && !remoteEqualPrevSync) {
             // If only one compares true (no prev also means it compares False), the other is modified. Backup and sync.
@@ -1014,11 +1085,7 @@ const getSyncPlanInplace = async (
             mixedEntry.change = false;
             keptFolder.add(getParentFolder(key));
           }
-        } else if (
-          (prevSync.mtimeSvr === remote.mtimeCli ||
-            prevSync.mtimeSvr === remote.mtimeSvr) &&
-          prevSync.sizeEnc === remote.sizeEnc
-        ) {
+        } else if (isRemoteEntityEqualPrevSync(prevSync, remote)) {
           // if B is in the previous list and UNMODIFIED, B has been deleted by A
           if (syncDirection === "incremental_push_only") {
             mixedEntry.decisionBranch = 29;
@@ -1202,7 +1269,9 @@ const getSyncPlanInplace = async (
   const currTimeFmt = unixTimeToStr(currTime);
   // because the path should not as / in the beginning,
   // we should be safe to add these keys:
-  const sizeofmixedEntityMappings = roughSizeOfObject(mixedEntityMappings);
+  const sizeofmixedEntityMappings = profiler?.recordSize
+    ? roughSizeOfObject(mixedEntityMappings)
+    : undefined;
   mixedEntityMappings["/$@meta"] = {
     key: "/$@meta", // don't mess up with the types
     sideNotes: {
@@ -1407,7 +1476,8 @@ const dispatchOperationToActualV3 = async (
   fsLocal: FakeFs,
   fsEncrypt: FakeFsEncrypt,
   db: InternalDBs,
-  conflictAction: ConflictActionType
+  conflictAction: ConflictActionType,
+  enableConditionalPut = false
 ) => {
   // console.debug(
   //   `inside dispatchOperationToActualV3, key=${key}, r=${JSON.stringify(
@@ -1508,12 +1578,77 @@ const dispatchOperationToActualV3 = async (
     r.decision === "conflict_modified_then_keep_local"
   ) {
     // console.debug(`before upload in sync, r=${JSON.stringify(r, null, 2)}`);
-    const mtimeCli = (await fsLocal.stat(r.key)).mtimeCli!;
-    const { entity, content } = await copyFileOrFolder(
-      r.key,
-      fsLocal,
-      fsEncrypt
-    );
+    const localStat = await fsLocal.stat(r.key);
+    const mtimeCli = localStat.mtimeCli!;
+    let writeOptions: WriteFileConditionOptions | undefined;
+    if (enableConditionalPut && !r.key.endsWith("/")) {
+      if (
+        r.decision === "local_is_modified_then_push" &&
+        r.remote?.etag !== undefined &&
+        r.remote.etag !== ""
+      ) {
+        writeOptions = { ifMatch: r.remote.etag };
+      } else if (r.decision === "local_is_created_then_push") {
+        writeOptions = { ifNoneMatch: "*" };
+      }
+    }
+
+    let entity: Entity;
+    let content: ArrayBuffer | undefined;
+    try {
+      const res = await copyFileOrFolder(
+        r.key,
+        fsLocal,
+        fsEncrypt,
+        localStat,
+        writeOptions
+      );
+      entity = res.entity;
+      content = res.content;
+    } catch (err) {
+      // S9: Conditional PUT returned 412 Precondition Failed -> remote changed concurrently!
+      if (err instanceof S3HttpError && err.status === 412) {
+        if (conflictAction === "smart_conflict") {
+          await clearPrevSyncRecordByVaultAndProfile(
+            db,
+            vaultRandomID,
+            profileID,
+            r.key
+          );
+          await tryDuplicateFile(
+            r.key,
+            fsLocal,
+            fsEncrypt,
+            async (upload) => {
+              if (upload !== undefined) {
+                fullfillMTimeOfRemoteEntityInplace(upload, mtimeCli);
+                await upsertPrevSyncRecordByVaultAndProfile(
+                  db,
+                  vaultRandomID,
+                  profileID,
+                  upload
+                );
+              }
+            },
+            async (download) => {
+              if (download !== undefined) {
+                await upsertPrevSyncRecordByVaultAndProfile(
+                  db,
+                  vaultRandomID,
+                  profileID,
+                  download
+                );
+              }
+            }
+          );
+          return;
+        }
+        throw new Error(
+          `PreconditionFailed (412): remote changed concurrently while uploading "${r.key}"; skipped overwrite to preserve remote data.`
+        );
+      }
+      throw err;
+    }
     // TODO: abstract away the dirty hack
     fullfillMTimeOfRemoteEntityInplace(entity, mtimeCli);
     // console.debug(`after fullfill, entity=${JSON.stringify(entity,null,2)}`)
@@ -1546,7 +1681,12 @@ const dispatchOperationToActualV3 = async (
     if (r.key.endsWith("/")) {
       await fsLocal.mkdir(r.key);
     } else {
-      const { entity, content } = await copyFile(r.key, fsEncrypt, fsLocal);
+      const { entity, content } = await copyFile(
+        r.key,
+        fsEncrypt,
+        fsLocal,
+        r.remote
+      );
       e1 = entity;
       c1 = content;
     }
@@ -1727,7 +1867,8 @@ export const doActualSync = async (
   profiler: Profiler | undefined,
   conflictAction: ConflictActionType,
   triggerSource: SyncTriggerSourceType,
-  callbackSyncProcess?: any
+  callbackSyncProcess?: any,
+  enableConditionalPut = false
 ) => {
   profiler?.addIndent();
   profiler?.insert("doActualSync: enter");
@@ -1824,8 +1965,93 @@ export const doActualSync = async (
       const potentialErrors: Error[] = [];
       let tooManyErrors = false;
 
-      for (let k = 0; k < singleLevelOps.length; ++k) {
-        const val = singleLevelOps[k];
+      // S8: Aggregate remote deletions into S3 native DeleteObjects batches (up to 1,000 keys/RTT)
+      let opsForQueue = singleLevelOps;
+      if (i === 2 && fsEncrypt.supportsRmBatch()) {
+        const remoteBatchOps: MixedEntity[] = [];
+        const remainingOps: MixedEntity[] = [];
+        for (const val of singleLevelOps) {
+          if (
+            val.decision === "local_is_deleted_thus_also_delete_remote" ||
+            val.decision === "folder_to_be_deleted_on_remote" ||
+            val.decision === "folder_to_be_deleted_on_both"
+          ) {
+            remoteBatchOps.push(val);
+          } else {
+            remainingOps.push(val);
+          }
+        }
+
+        if (remoteBatchOps.length >= 2) {
+          opsForQueue = remainingOps;
+          const batchByKey = new Map<string, MixedEntity>();
+          const localDeletePromises: Promise<void>[] = [];
+
+          for (const val of remoteBatchOps) {
+            batchByKey.set(val.key, val);
+            await callbackSyncProcess?.(
+              triggerSource,
+              realCounter,
+              realTotalCount,
+              val.key,
+              val.decision
+            );
+            if (val.change === undefined || val.change) {
+              realCounter += 1;
+            }
+            if (val.decision === "folder_to_be_deleted_on_both") {
+              localDeletePromises.push(
+                queue.add(async () => {
+                  await fsLocal.rm(val.key);
+                })
+              );
+            }
+          }
+
+          if (localDeletePromises.length > 0) {
+            await Promise.all(localDeletePromises);
+          }
+
+          const batchResult = await fsEncrypt.rmBatch(
+            remoteBatchOps.map((x) => x.key)
+          );
+          const failedKeys = new Set<string>();
+          for (const errItem of batchResult.errors) {
+            failedKeys.add(errItem.key);
+            potentialErrors.push(
+              new Error(`${errItem.key}: ${errItem.message}`)
+            );
+          }
+
+          for (const val of remoteBatchOps) {
+            if (failedKeys.has(val.key)) {
+              continue;
+            }
+            await clearPrevSyncRecordByVaultAndProfile(
+              db,
+              vaultRandomID,
+              profileID,
+              val.key
+            );
+            if (
+              conflictAction === "smart_conflict" &&
+              val.decision === "local_is_deleted_thus_also_delete_remote" &&
+              val.remote !== undefined &&
+              isMergable(val.remote)
+            ) {
+              await clearFileContentHistoryByVaultAndProfile(
+                db,
+                vaultRandomID,
+                profileID,
+                val.key
+              );
+            }
+          }
+        }
+      }
+
+      for (let k = 0; k < opsForQueue.length; ++k) {
+        const val = opsForQueue[k];
         const key = val.key;
 
         const fn = async () => {
@@ -1853,7 +2079,8 @@ export const doActualSync = async (
             fsLocal,
             fsEncrypt,
             db,
-            conflictAction
+            conflictAction,
+            enableConditionalPut
           );
 
           // console.debug(`finished ${key}`);
@@ -1965,6 +2192,16 @@ export async function syncer(
       `finish step${step} (list partial remote and check password)`
     );
 
+    // S7: Load local prevSync records BEFORE remote walk so S3 can skip HeadObject
+    // on unchanged ETags (O(N) -> O(Δ)) when useAccurateMTime is enabled.
+    const prevSyncEntityList = await getAllPrevSyncRecordsByVaultAndProfile(
+      db,
+      vaultRandomID,
+      profileID
+    );
+    fsEncrypt.setPrevSyncHint(prevSyncEntityList);
+    profiler?.insert(`finish loading prev sync (${prevSyncEntityList.length})`);
+
     step = 3;
     await notifyFunc?.(triggerSource, step);
     await ribboonFunc?.(triggerSource, step);
@@ -1987,13 +2224,6 @@ export async function syncer(
     await notifyFunc?.(triggerSource, step);
     await ribboonFunc?.(triggerSource, step);
     await statusBarFunc?.(triggerSource, step, everythingOk);
-    const prevSyncEntityList = await getAllPrevSyncRecordsByVaultAndProfile(
-      db,
-      vaultRandomID,
-      profileID
-    );
-    // console.debug(`prevSyncEntityList:`);
-    // console.debug(prevSyncEntityList);
     profiler?.insert(`finish step${step} (prev sync)`);
 
     step = 6;
@@ -2060,7 +2290,9 @@ export async function syncer(
         profiler,
         settings.conflictAction ?? "keep_newer",
         triggerSource,
-        callbackSyncProcess
+        callbackSyncProcess,
+        settings.serviceType === "s3" &&
+          (settings.s3.enableConditionalPut ?? false)
       );
       profiler?.insert(`finish step${step} (actual sync)`);
     } else {
@@ -2078,17 +2310,20 @@ export async function syncer(
 
     profiler?.insert("finish error branch");
   } finally {
+    try {
+      profiler?.insert("finish syncRun");
+      // console.debug(profiler?.toString());
+      await profiler?.save(db, vaultRandomID, settings.serviceType);
+
+      step = 8;
+      await notifyFunc?.(triggerSource, step);
+      await ribboonFunc?.(triggerSource, step);
+      await statusBarFunc?.(triggerSource, step, everythingOk);
+    } catch (finalError) {
+      console.error("error while finalizing sync:", finalError);
+    } finally {
+      console.info(`ending sync.`);
+      markIsSyncingFunc(false);
+    }
   }
-
-  profiler?.insert("finish syncRun");
-  // console.debug(profiler?.toString());
-  await profiler?.save(db, vaultRandomID, settings.serviceType);
-
-  step = 8;
-  await notifyFunc?.(triggerSource, step);
-  await ribboonFunc?.(triggerSource, step);
-  await statusBarFunc?.(triggerSource, step, everythingOk);
-
-  console.info(`ending sync.`);
-  markIsSyncingFunc(false);
 }

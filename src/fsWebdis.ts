@@ -1,4 +1,4 @@
-import { isEqual } from "lodash";
+import isEqual from "lodash/isEqual";
 import {
   DEFAULT_CONTENT_TYPE,
   type Entity,

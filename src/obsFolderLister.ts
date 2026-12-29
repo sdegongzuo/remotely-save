@@ -1,10 +1,6 @@
 import type { ListedFiles, Vault } from "obsidian";
 import type { Entity } from "./baseTypes";
-
-import { Queue } from "@fyears/tsqueue";
-import chunk from "lodash/chunk";
-import flatten from "lodash/flatten";
-import { isSpecialFolderNameToSkip, statFix } from "./misc";
+import { isSpecialFolderNameToSkip, statFix, walkBreadthFirst } from "./misc";
 
 const isPluginDirItself = (x: string, pluginId: string) => {
   return (
@@ -37,98 +33,77 @@ export const listFilesInObsFolder = async (
   pluginId: string,
   bookmarksOnly: boolean
 ): Promise<Entity[]> => {
-  const q = new Queue([configDir]);
-  const CHUNK_SIZE = 10;
-  let contents: Entity[] = [];
+  const CONCURRENCY = 10;
 
-  let iterRound = 0;
+  let contents = await walkBreadthFirst<Entity>(
+    [configDir],
+    CONCURRENCY,
+    async (x) => {
+      const statRes = await statFix(vault, x);
 
-  while (q.length > 0) {
-    const itemsToFetch: string[] = [];
-    while (q.length > 0) {
-      itemsToFetch.push(q.pop()!);
-    }
+      if (statRes === undefined || statRes === null) {
+        throw Error("something goes wrong while listing hidden folder");
+      }
+      const isFolder = statRes.type === "folder";
+      let children: ListedFiles | undefined = undefined;
+      if (isFolder) {
+        children = await vault.adapter.list(x);
+      }
 
-    const itemsToFetchChunks = chunk(itemsToFetch, CHUNK_SIZE);
-    for (const singleChunk of itemsToFetchChunks) {
-      const r = singleChunk.map(async (x) => {
-        const statRes = await statFix(vault, x);
+      if (
+        !isFolder &&
+        (statRes.mtime === undefined ||
+          statRes.mtime === null ||
+          statRes.mtime === 0)
+      ) {
+        throw Error(
+          `File in Obsidian ${configDir} has last modified time 0: ${x}, don't know how to deal with it.`
+        );
+      }
 
-        if (statRes === undefined || statRes === null) {
-          throw Error("something goes wrong while listing hidden folder");
-        }
-        const isFolder = statRes.type === "folder";
-        let children: ListedFiles | undefined = undefined;
-        if (isFolder) {
-          children = await vault.adapter.list(x);
-        }
+      const itself: Entity = {
+        key: isFolder ? `${x}/` : x, // local always unencrypted
+        keyRaw: isFolder ? `${x}/` : x,
+        mtimeCli: statRes.mtime,
+        mtimeSvr: statRes.mtime,
+        size: statRes.size, // local always unencrypted
+        sizeRaw: statRes.size,
+      };
 
-        if (
-          !isFolder &&
-          (statRes.mtime === undefined ||
-            statRes.mtime === null ||
-            statRes.mtime === 0)
-        ) {
-          throw Error(
-            `File in Obsidian ${configDir} has last modified time 0: ${x}, don't know how to deal with it.`
-          );
-        }
-
-        return {
-          itself: {
-            key: isFolder ? `${x}/` : x, // local always unencrypted
-            keyRaw: isFolder ? `${x}/` : x,
-            mtimeCli: statRes.mtime,
-            mtimeSvr: statRes.mtime,
-            size: statRes.size, // local always unencrypted
-            sizeRaw: statRes.size,
-          },
-          children: children,
-        };
-      });
-      const r2 = flatten(await Promise.all(r));
-
-      for (const iter of r2) {
-        contents.push(iter.itself);
-        const isInsideSelfPlugin = isPluginDirItself(iter.itself.key, pluginId);
-        if (iter.children !== undefined) {
-          for (const iter2 of iter.children.folders) {
-            if (
-              isSpecialFolderNameToSkip(iter2, ["workspace", "workspace.json"])
-            ) {
-              continue;
-            }
-            if (isInsideSelfPlugin && !isLikelyPluginSubFiles(iter2)) {
-              // special treatment for remotely-save folder
-              continue;
-            }
-            q.push(iter2);
+      const nextItems: string[] = [];
+      const isInsideSelfPlugin = isPluginDirItself(itself.key!, pluginId);
+      if (children !== undefined) {
+        for (const iter2 of children.folders) {
+          if (
+            isSpecialFolderNameToSkip(iter2, ["workspace", "workspace.json"])
+          ) {
+            continue;
           }
-          for (const iter2 of iter.children.files) {
-            if (
-              isSpecialFolderNameToSkip(iter2, ["workspace", "workspace.json"])
-            ) {
-              continue;
-            }
-            if (isInsideSelfPlugin && !isLikelyPluginSubFiles(iter2)) {
-              // special treatment for remotely-save folder
-              continue;
-            }
-            q.push(iter2);
+          if (isInsideSelfPlugin && !isLikelyPluginSubFiles(iter2)) {
+            continue;
           }
+          nextItems.push(iter2);
+        }
+        for (const iter2 of children.files) {
+          if (
+            isSpecialFolderNameToSkip(iter2, ["workspace", "workspace.json"])
+          ) {
+            continue;
+          }
+          if (isInsideSelfPlugin && !isLikelyPluginSubFiles(iter2)) {
+            continue;
+          }
+          nextItems.push(iter2);
         }
       }
-    }
 
-    if (bookmarksOnly && iterRound > 1) {
-      // list until bookmarks.json is found or next level is arrived.
-      break;
-    }
-
-    iterRound += 1;
-  }
-
-  // console.debug(`contents in obs config: ${JSON.stringify(contents)}`);
+      return {
+        results: [itself],
+        nextItems,
+      };
+    },
+    bookmarksOnly ? 1 : undefined
+  );
 
   if (bookmarksOnly) {
     contents = contents.filter(

@@ -1,4 +1,3 @@
-import { CryptoProvider, PublicClientApplication } from "@azure/msal-node";
 import type { AuthenticationProvider } from "@microsoft/microsoft-graph-client";
 import type {
   DriveItem,
@@ -19,7 +18,12 @@ import {
 } from "./baseTypes";
 import { VALID_REQURL } from "./baseTypesObs";
 import { FakeFs } from "./fsAll";
-import { bufferToArrayBuffer } from "./misc";
+import {
+  bufferToArrayBuffer,
+  buildMicrosoftAuthCodeUrl,
+  createSingleFlight,
+  generatePkceCodes,
+} from "./misc";
 
 const SCOPES = ["User.Read", "Files.ReadWrite.AppFolder", "offline_access"];
 const REDIRECT_URI = `obsidian://${COMMAND_CALLBACK_ONEDRIVE}`;
@@ -46,29 +50,14 @@ export async function getAuthUrlAndVerifier(
   clientID: string,
   authority: string
 ) {
-  const cryptoProvider = new CryptoProvider();
-  const { verifier, challenge } = await cryptoProvider.generatePkceCodes();
-
-  const pkceCodes = {
-    challengeMethod: "S256", // Use SHA256 Algorithm
-    verifier: verifier,
-    challenge: challenge,
-  };
-
-  const authCodeUrlParams = {
-    redirectUri: REDIRECT_URI,
-    scopes: SCOPES,
-    codeChallenge: pkceCodes.challenge, // PKCE Code Challenge
-    codeChallengeMethod: pkceCodes.challengeMethod, // PKCE Code Challenge Method
-  };
-
-  const pca = new PublicClientApplication({
-    auth: {
-      clientId: clientID,
-      authority: authority,
-    },
-  });
-  const authCodeUrl = await pca.getAuthCodeUrl(authCodeUrlParams);
+  const { verifier, challenge } = await generatePkceCodes();
+  const authCodeUrl = buildMicrosoftAuthCodeUrl(
+    clientID,
+    authority,
+    REDIRECT_URI,
+    SCOPES,
+    challenge
+  );
 
   return {
     authUrl: authCodeUrl,
@@ -482,6 +471,7 @@ ${constructFromDriveItemToEntityError(x)}`
 class MyAuthProvider implements AuthenticationProvider {
   onedriveConfig: OnedriveConfig;
   saveUpdatedConfigFunc: () => Promise<any>;
+  refreshSingleFlight = createSingleFlight<string>();
   constructor(
     onedriveConfig: OnedriveConfig,
     saveUpdatedConfigFunc: () => Promise<any>
@@ -498,10 +488,14 @@ class MyAuthProvider implements AuthenticationProvider {
       throw Error("The user has not manually auth yet.");
     }
 
-    const currentTs = Date.now();
-    if (this.onedriveConfig.accessTokenExpiresAtTime > currentTs) {
+    if (this.onedriveConfig.accessTokenExpiresAtTime > Date.now()) {
       return this.onedriveConfig.accessToken;
-    } else {
+    }
+    return await this.refreshSingleFlight(async () => {
+      const currentTs = Date.now();
+      if (this.onedriveConfig.accessTokenExpiresAtTime > currentTs) {
+        return this.onedriveConfig.accessToken;
+      }
       // use refreshToken to refresh
       const r = await sendRefreshTokenReq(
         this.onedriveConfig.clientID,
@@ -523,7 +517,7 @@ class MyAuthProvider implements AuthenticationProvider {
       await this.saveUpdatedConfigFunc();
       console.info("Onedrive accessToken updated");
       return this.onedriveConfig.accessToken;
-    }
+    });
   }
 }
 

@@ -9,6 +9,7 @@ pnpm-lock.yaml
 
 # build
 main.js
+main.s3.js
 *.js.map
 
 # obsidian

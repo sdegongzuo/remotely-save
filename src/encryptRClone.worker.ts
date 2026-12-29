@@ -1,7 +1,8 @@
 import { Cipher as CipherRCloneCryptPack } from "@fyears/rclone-crypt";
 import { nanoid } from "nanoid";
 
-const ctx: WorkerGlobalScope = self as any;
+const ctx: WorkerGlobalScope | undefined =
+  typeof self !== "undefined" ? (self as any) : undefined;
 
 const workerNanoID = nanoid();
 const cipher = new CipherRCloneCryptPack("base64");
@@ -25,7 +26,7 @@ async function decryptContentBuf(input: ArrayBuffer) {
   return (await cipher.decryptData(new Uint8Array(input))).buffer;
 }
 
-ctx.addEventListener("message", async (event: any) => {
+ctx?.addEventListener("message", async (event: any) => {
   const port: MessagePort = event.ports[0];
   const {
     action,
@@ -33,6 +34,7 @@ ctx.addEventListener("message", async (event: any) => {
     nameKeyBuf,
     nameTweakBuf,
     inputName,
+    inputNames,
     inputContent,
   } = event.data as {
     action:
@@ -40,145 +42,181 @@ ctx.addEventListener("message", async (event: any) => {
       | "encryptContent"
       | "decryptContent"
       | "encryptName"
-      | "decryptName";
+      | "decryptName"
+      | "encryptNames"
+      | "decryptNames";
     dataKeyBuf?: ArrayBuffer;
     nameKeyBuf?: ArrayBuffer;
     nameTweakBuf?: ArrayBuffer;
     inputName?: string;
+    inputNames?: string[];
     inputContent?: ArrayBuffer;
   };
 
-  // console.debug(`worker [${workerNanoID}]: receiving action=${action}`);
-
-  if (action === "prepare") {
-    // console.debug(`worker [${workerNanoID}]: prepare: start`);
-    try {
-      if (
-        dataKeyBuf === undefined ||
-        nameKeyBuf === undefined ||
-        nameTweakBuf === undefined
-      ) {
-        // console.debug(`worker [${workerNanoID}]: prepare: no buffer??`);
-        throw Error(
-          `worker [${workerNanoID}]: prepare: internal keys not transferred to worker properly`
+  try {
+    if (action === "prepare") {
+      try {
+        if (
+          dataKeyBuf === undefined ||
+          nameKeyBuf === undefined ||
+          nameTweakBuf === undefined
+        ) {
+          throw Error(
+            `worker [${workerNanoID}]: prepare: internal keys not transferred to worker properly`
+          );
+        }
+        cipher.updateInternalKey(
+          new Uint8Array(dataKeyBuf),
+          new Uint8Array(nameKeyBuf),
+          new Uint8Array(nameTweakBuf)
         );
-      }
-      // console.debug(`worker [${workerNanoID}]: prepare: so we update`);
-      cipher.updateInternalKey(
-        new Uint8Array(dataKeyBuf),
-        new Uint8Array(nameKeyBuf),
-        new Uint8Array(nameTweakBuf)
-      );
-      port.postMessage({
-        status: "ok",
-      });
-    } catch (error) {
-      console.error(error);
-      port.postMessage({
-        status: "error",
-        error: error,
-      });
-    }
-  } else if (action === "encryptName") {
-    try {
-      if (inputName === undefined) {
-        throw Error(
-          `worker [${workerNanoID}]: encryptName: internal inputName not transferred to worker properly`
-        );
-      }
-      const outputName = await encryptNameStr(inputName);
-      // console.debug(
-      //   `worker [${workerNanoID}]: after encryptNameStr, before postMessage`
-      // );
-      port.postMessage({
-        status: "ok",
-        outputName: outputName,
-      });
-    } catch (error) {
-      console.error(`worker [${workerNanoID}]: encryptName=${inputName}`);
-      console.error(error);
-      port.postMessage({
-        status: "error",
-        error: error,
-      });
-    }
-  } else if (action === "decryptName") {
-    try {
-      if (inputName === undefined) {
-        throw Error(
-          `worker [${workerNanoID}]: decryptName: internal inputName not transferred to worker properly`
-        );
-      }
-      const outputName = await decryptNameStr(inputName);
-      // console.debug(
-      //   `worker [${workerNanoID}]: after decryptNameStr, before postMessage`
-      // );
-      port.postMessage({
-        status: "ok",
-        outputName: outputName,
-      });
-    } catch (error) {
-      console.error(`worker [${workerNanoID}]: decryptName=${inputName}`);
-      console.error(error);
-      port.postMessage({
-        status: "error",
-        error: error,
-      });
-    }
-  } else if (action === "encryptContent") {
-    try {
-      if (inputContent === undefined) {
-        throw Error(
-          `worker [${workerNanoID}]: encryptContent: internal inputContent not transferred to worker properly`
-        );
-      }
-      const outputContent = await encryptContentBuf(inputContent);
-      // console.debug(
-      //   `worker [${workerNanoID}]: after encryptContentBuf, before postMessage`
-      // );
-      port.postMessage(
-        {
+        port.postMessage({
           status: "ok",
-          outputContent: outputContent,
-        },
-        [outputContent] // on worker side, we don't reuse anything so it's safe to transfer
-      );
-    } catch (error) {
-      console.error(error);
-      port.postMessage({
-        status: "error",
-        error: error,
-      });
-    }
-  } else if (action === "decryptContent") {
-    try {
-      if (inputContent === undefined) {
-        throw Error(
-          `worker [${workerNanoID}]: decryptContent: internal inputContent not transferred to worker properly`
-        );
+        });
+      } catch (error) {
+        console.error(error);
+        port.postMessage({
+          status: "error",
+          error: error,
+        });
       }
-      const outputContent = await decryptContentBuf(inputContent);
-      // console.debug(
-      //   `worker [${workerNanoID}]: after decryptContentBuf, before postMessage`
-      // );
-      port.postMessage(
-        {
+    } else if (action === "encryptName") {
+      try {
+        if (inputName === undefined) {
+          throw Error(
+            `worker [${workerNanoID}]: encryptName: internal inputName not transferred to worker properly`
+          );
+        }
+        const outputName = await encryptNameStr(inputName);
+        port.postMessage({
           status: "ok",
-          outputContent: outputContent,
-        },
-        [outputContent] // on worker side, we don't reuse anything so it's safe to transfer
-      );
-    } catch (error) {
-      console.error(error);
+          outputName: outputName,
+        });
+      } catch (error) {
+        console.error(`worker [${workerNanoID}]: encryptName=${inputName}`);
+        console.error(error);
+        port.postMessage({
+          status: "error",
+          error: error,
+        });
+      }
+    } else if (action === "encryptNames") {
+      try {
+        if (inputNames === undefined) {
+          throw Error(
+            `worker [${workerNanoID}]: encryptNames: internal inputNames not transferred to worker properly`
+          );
+        }
+        const outputNames: string[] = new Array(inputNames.length);
+        for (let i = 0; i < inputNames.length; ++i) {
+          outputNames[i] = await encryptNameStr(inputNames[i]);
+        }
+        port.postMessage({
+          status: "ok",
+          outputNames: outputNames,
+        });
+      } catch (error) {
+        console.error(`worker [${workerNanoID}]: encryptNames failed`);
+        console.error(error);
+        port.postMessage({
+          status: "error",
+          error: error,
+        });
+      }
+    } else if (action === "decryptName") {
+      try {
+        if (inputName === undefined) {
+          throw Error(
+            `worker [${workerNanoID}]: decryptName: internal inputName not transferred to worker properly`
+          );
+        }
+        const outputName = await decryptNameStr(inputName);
+        port.postMessage({
+          status: "ok",
+          outputName: outputName,
+        });
+      } catch (error) {
+        console.error(`worker [${workerNanoID}]: decryptName=${inputName}`);
+        console.error(error);
+        port.postMessage({
+          status: "error",
+          error: error,
+        });
+      }
+    } else if (action === "decryptNames") {
+      try {
+        if (inputNames === undefined) {
+          throw Error(
+            `worker [${workerNanoID}]: decryptNames: internal inputNames not transferred to worker properly`
+          );
+        }
+        const outputNames: string[] = new Array(inputNames.length);
+        for (let i = 0; i < inputNames.length; ++i) {
+          outputNames[i] = await decryptNameStr(inputNames[i]);
+        }
+        port.postMessage({
+          status: "ok",
+          outputNames: outputNames,
+        });
+      } catch (error) {
+        console.error(`worker [${workerNanoID}]: decryptNames failed`);
+        console.error(error);
+        port.postMessage({
+          status: "error",
+          error: error,
+        });
+      }
+    } else if (action === "encryptContent") {
+      try {
+        if (inputContent === undefined) {
+          throw Error(
+            `worker [${workerNanoID}]: encryptContent: internal inputContent not transferred to worker properly`
+          );
+        }
+        const outputContent = await encryptContentBuf(inputContent);
+        port.postMessage(
+          {
+            status: "ok",
+            outputContent: outputContent,
+          },
+          [outputContent] // on worker side, we don't reuse anything so it's safe to transfer
+        );
+      } catch (error) {
+        console.error(error);
+        port.postMessage({
+          status: "error",
+          error: error,
+        });
+      }
+    } else if (action === "decryptContent") {
+      try {
+        if (inputContent === undefined) {
+          throw Error(
+            `worker [${workerNanoID}]: decryptContent: internal inputContent not transferred to worker properly`
+          );
+        }
+        const outputContent = await decryptContentBuf(inputContent);
+        port.postMessage(
+          {
+            status: "ok",
+            outputContent: outputContent,
+          },
+          [outputContent] // on worker side, we don't reuse anything so it's safe to transfer
+        );
+      } catch (error) {
+        console.error(error);
+        port.postMessage({
+          status: "error",
+          error: error,
+        });
+      }
+    } else {
       port.postMessage({
         status: "error",
-        error: error,
+        error: `worker [${workerNanoID}]: unknown action=${action}`,
       });
     }
-  } else {
-    port.postMessage({
-      status: "error",
-      error: `worker [${workerNanoID}]: unknown action=${action}`,
-    });
+  } finally {
+    port?.close();
   }
 });

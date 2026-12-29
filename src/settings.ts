@@ -1,4 +1,3 @@
-import { Eye, EyeOff, createElement } from "lucide";
 import {
   type App,
   Modal,
@@ -21,15 +20,6 @@ import type {
 } from "./baseTypes";
 
 import cloneDeep from "lodash/cloneDeep";
-import { generateAzureBlobStorageSettingsPart } from "../pro/src/settingsAzureBlobStorage";
-import { generateBoxSettingsPart } from "../pro/src/settingsBox";
-import { generateClearDupFilesSettingsPart } from "../pro/src/settingsClearDupFiles";
-import { generateGoogleDriveSettingsPart } from "../pro/src/settingsGoogleDrive";
-import { generateKoofrSettingsPart } from "../pro/src/settingsKoofr";
-import { generateOnedriveFullSettingsPart } from "../pro/src/settingsOnedriveFull";
-import { generatePCloudSettingsPart } from "../pro/src/settingsPCloud";
-import { generateProSettingsPart } from "../pro/src/settingsPro";
-import { generateYandexDiskSettingsPart } from "../pro/src/settingsYandexDisk";
 import { API_VER_ENSURE_REQURL_OK, VALID_REQURL } from "./baseTypesObs";
 import { messyConfigToNormal } from "./configPersist";
 import {
@@ -38,15 +28,10 @@ import {
 } from "./debugMode";
 import {
   DEFAULT_DROPBOX_CONFIG,
-  getAuthUrlAndVerifier as getAuthUrlAndVerifierDropbox,
-  sendAuthReq as sendAuthReqDropbox,
-  setConfigBySuccessfullAuthInplace,
-} from "./fsDropbox";
-import { getClient } from "./fsGetter";
-import {
   DEFAULT_ONEDRIVE_CONFIG,
-  getAuthUrlAndVerifier as getAuthUrlAndVerifierOnedrive,
-} from "./fsOnedrive";
+  DEFAULT_PROFILER_CONFIG,
+} from "./defaultConfigs";
+import { getClient } from "./fsGetter";
 import { simpleTransRemotePrefix } from "./fsS3";
 import type { TransItemType } from "./i18n";
 import {
@@ -67,7 +52,9 @@ import {
   checkHasSpecialCharForDir,
   stringToFragment,
 } from "./misc";
-import { DEFAULT_PROFILER_CONFIG } from "./profiler";
+import type { RemotelySaveSettingTab } from "./settingsTab";
+
+declare const __REMOTELY_SAVE_S3_ONLY__: boolean | undefined;
 
 class PasswordModal extends Modal {
   plugin: RemotelySavePlugin;
@@ -414,6 +401,18 @@ class DropboxAuthModal extends Modal {
       needManualPatse = true;
     }
 
+    if (
+      typeof __REMOTELY_SAVE_S3_ONLY__ !== "undefined" &&
+      __REMOTELY_SAVE_S3_ONLY__
+    ) {
+      throw Error("Dropbox is not included in S3-only build");
+    }
+    const {
+      getAuthUrlAndVerifier: getAuthUrlAndVerifierDropbox,
+      sendAuthReq: sendAuthReqDropbox,
+      setConfigBySuccessfullAuthInplace,
+    } = require("./fsDropbox") as typeof import("./fsDropbox");
+
     const { authUrl, verifier } = await getAuthUrlAndVerifierDropbox(
       this.plugin.settings.dropbox.clientID,
       needManualPatse
@@ -555,6 +554,15 @@ export class OnedriveAuthModal extends Modal {
 
   async onOpen() {
     const { contentEl } = this;
+
+    if (
+      typeof __REMOTELY_SAVE_S3_ONLY__ !== "undefined" &&
+      __REMOTELY_SAVE_S3_ONLY__
+    ) {
+      throw Error("OneDrive is not included in S3-only build");
+    }
+    const { getAuthUrlAndVerifier: getAuthUrlAndVerifierOnedrive } =
+      require("./fsOnedrive") as typeof import("./fsOnedrive");
 
     const { authUrl, verifier } = await getAuthUrlAndVerifierOnedrive(
       this.plugin.settings.onedrive.clientID,
@@ -795,14 +803,13 @@ class ExportSettingsQrCodeModal extends Modal {
   }
 }
 
-const getEyesElements = () => {
-  const eyeEl = createElement(Eye);
-  const eyeOffEl = createElement(EyeOff);
-  return {
-    eye: eyeEl.outerHTML,
-    eyeOff: eyeOffEl.outerHTML,
-  };
-};
+const ICON_SVG_EYE = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>`;
+const ICON_SVG_EYE_OFF = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`;
+
+const getEyesElements = () => ({
+  eye: ICON_SVG_EYE,
+  eyeOff: ICON_SVG_EYE_OFF,
+});
 
 export const wrapTextWithPasswordHide = (text: TextComponent) => {
   const { eye, eyeOff } = getEyesElements();
@@ -821,7 +828,13 @@ export const wrapTextWithPasswordHide = (text: TextComponent) => {
   return text;
 };
 
-export class RemotelySaveSettingTab extends PluginSettingTab {
+export const renderRemotelySaveSettings = (tab: RemotelySaveSettingTab) => {
+  const impl = new RemotelySaveSettingTabImpl(tab.app, tab.plugin);
+  impl.containerEl = tab.containerEl;
+  impl.display();
+};
+
+export class RemotelySaveSettingTabImpl extends PluginSettingTab {
   readonly plugin: RemotelySavePlugin;
 
   constructor(app: App, plugin: RemotelySavePlugin) {
@@ -1838,6 +1851,18 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
         });
       });
 
+    const createEmptyProSection = () => {
+      const div = containerEl.createEl("div");
+      div.hide();
+      const allowedDiv = div.createEl("div");
+      const notShowSetting = new Setting(div);
+      return { div, allowedDiv, notShowSetting };
+    };
+
+    const isS3Only =
+      typeof __REMOTELY_SAVE_S3_ONLY__ !== "undefined" &&
+      __REMOTELY_SAVE_S3_ONLY__;
+
     //////////////////////////////////////////////////
     // below for Onedrive (Full)
     //////////////////////////////////////////////////
@@ -1846,13 +1871,24 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       onedriveFullDiv,
       onedriveFullAllowedToUsedDiv,
       onedriveFullNotShowUpHintSetting,
-    } = generateOnedriveFullSettingsPart(
-      containerEl,
-      t,
-      this.app,
-      this.plugin,
-      () => this.plugin.saveSettings()
-    );
+    } = isS3Only
+      ? (() => {
+          const s = createEmptyProSection();
+          return {
+            onedriveFullDiv: s.div,
+            onedriveFullAllowedToUsedDiv: s.allowedDiv,
+            onedriveFullNotShowUpHintSetting: s.notShowSetting,
+          };
+        })()
+      : (
+          require("../pro/src/settingsOnedriveFull") as typeof import("../pro/src/settingsOnedriveFull")
+        ).generateOnedriveFullSettingsPart(
+          containerEl,
+          t,
+          this.app,
+          this.plugin,
+          () => this.plugin.saveSettings()
+        );
 
     //////////////////////////////////////////////////
     // below for googledrive
@@ -1862,31 +1898,67 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       googleDriveDiv,
       googleDriveAllowedToUsedDiv,
       googleDriveNotShowUpHintSetting,
-    } = generateGoogleDriveSettingsPart(
-      containerEl,
-      t,
-      this.app,
-      this.plugin,
-      () => this.plugin.saveSettings()
-    );
+    } = isS3Only
+      ? (() => {
+          const s = createEmptyProSection();
+          return {
+            googleDriveDiv: s.div,
+            googleDriveAllowedToUsedDiv: s.allowedDiv,
+            googleDriveNotShowUpHintSetting: s.notShowSetting,
+          };
+        })()
+      : (
+          require("../pro/src/settingsGoogleDrive") as typeof import("../pro/src/settingsGoogleDrive")
+        ).generateGoogleDriveSettingsPart(
+          containerEl,
+          t,
+          this.app,
+          this.plugin,
+          () => this.plugin.saveSettings()
+        );
 
     //////////////////////////////////////////////////
     // below for box
     //////////////////////////////////////////////////
 
-    const { boxDiv, boxAllowedToUsedDiv, boxNotShowUpHintSetting } =
-      generateBoxSettingsPart(containerEl, t, this.app, this.plugin, () =>
-        this.plugin.saveSettings()
-      );
+    const { boxDiv, boxAllowedToUsedDiv, boxNotShowUpHintSetting } = isS3Only
+      ? (() => {
+          const s = createEmptyProSection();
+          return {
+            boxDiv: s.div,
+            boxAllowedToUsedDiv: s.allowedDiv,
+            boxNotShowUpHintSetting: s.notShowSetting,
+          };
+        })()
+      : (
+          require("../pro/src/settingsBox") as typeof import("../pro/src/settingsBox")
+        ).generateBoxSettingsPart(containerEl, t, this.app, this.plugin, () =>
+          this.plugin.saveSettings()
+        );
 
     //////////////////////////////////////////////////
     // below for pcloud
     //////////////////////////////////////////////////
 
     const { pCloudDiv, pCloudAllowedToUsedDiv, pCloudNotShowUpHintSetting } =
-      generatePCloudSettingsPart(containerEl, t, this.app, this.plugin, () =>
-        this.plugin.saveSettings()
-      );
+      isS3Only
+        ? (() => {
+            const s = createEmptyProSection();
+            return {
+              pCloudDiv: s.div,
+              pCloudAllowedToUsedDiv: s.allowedDiv,
+              pCloudNotShowUpHintSetting: s.notShowSetting,
+            };
+          })()
+        : (
+            require("../pro/src/settingsPCloud") as typeof import("../pro/src/settingsPCloud")
+          ).generatePCloudSettingsPart(
+            containerEl,
+            t,
+            this.app,
+            this.plugin,
+            () => this.plugin.saveSettings()
+          );
 
     //////////////////////////////////////////////////
     // below for yandexdisk
@@ -1896,22 +1968,48 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       yandexDiskDiv,
       yandexDiskAllowedToUsedDiv,
       yandexDiskNotShowUpHintSetting,
-    } = generateYandexDiskSettingsPart(
-      containerEl,
-      t,
-      this.app,
-      this.plugin,
-      () => this.plugin.saveSettings()
-    );
+    } = isS3Only
+      ? (() => {
+          const s = createEmptyProSection();
+          return {
+            yandexDiskDiv: s.div,
+            yandexDiskAllowedToUsedDiv: s.allowedDiv,
+            yandexDiskNotShowUpHintSetting: s.notShowSetting,
+          };
+        })()
+      : (
+          require("../pro/src/settingsYandexDisk") as typeof import("../pro/src/settingsYandexDisk")
+        ).generateYandexDiskSettingsPart(
+          containerEl,
+          t,
+          this.app,
+          this.plugin,
+          () => this.plugin.saveSettings()
+        );
 
     //////////////////////////////////////////////////
     // below for koofr
     //////////////////////////////////////////////////
 
     const { koofrDiv, koofrAllowedToUsedDiv, koofrNotShowUpHintSetting } =
-      generateKoofrSettingsPart(containerEl, t, this.app, this.plugin, () =>
-        this.plugin.saveSettings()
-      );
+      isS3Only
+        ? (() => {
+            const s = createEmptyProSection();
+            return {
+              koofrDiv: s.div,
+              koofrAllowedToUsedDiv: s.allowedDiv,
+              koofrNotShowUpHintSetting: s.notShowSetting,
+            };
+          })()
+        : (
+            require("../pro/src/settingsKoofr") as typeof import("../pro/src/settingsKoofr")
+          ).generateKoofrSettingsPart(
+            containerEl,
+            t,
+            this.app,
+            this.plugin,
+            () => this.plugin.saveSettings()
+          );
 
     //////////////////////////////////////////////////
     // below for Azure Blob Storage
@@ -1921,13 +2019,24 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       azureBlobStorageDiv,
       azureBlobStorageAllowedToUsedDiv,
       azureBlobStorageNotShowUpHintSetting,
-    } = generateAzureBlobStorageSettingsPart(
-      containerEl,
-      t,
-      this.app,
-      this.plugin,
-      () => this.plugin.saveSettings()
-    );
+    } = isS3Only
+      ? (() => {
+          const s = createEmptyProSection();
+          return {
+            azureBlobStorageDiv: s.div,
+            azureBlobStorageAllowedToUsedDiv: s.allowedDiv,
+            azureBlobStorageNotShowUpHintSetting: s.notShowSetting,
+          };
+        })()
+      : (
+          require("../pro/src/settingsAzureBlobStorage") as typeof import("../pro/src/settingsAzureBlobStorage")
+        ).generateAzureBlobStorageSettingsPart(
+          containerEl,
+          t,
+          this.app,
+          this.plugin,
+          () => this.plugin.saveSettings()
+        );
 
     //////////////////////////////////////////////////
     // below for general chooser (part 2/2)
@@ -2209,6 +2318,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
         .addButton((button) => {
           button.setButtonText(t("settings_resetstatusbar_button"));
           button.onClick(async () => {
+            await this.plugin.ensureDBReady();
             // reset last sync time
             await upsertLastSuccessSyncTimeByVault(
               this.plugin.db,
@@ -2423,7 +2533,11 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
         });
     });
 
-    generateClearDupFilesSettingsPart(advDiv, t, this.app, this.plugin);
+    if (!isS3Only) {
+      (
+        require("../pro/src/settingsClearDupFiles") as typeof import("../pro/src/settingsClearDupFiles")
+      ).generateClearDupFilesSettingsPart(advDiv, t, this.app, this.plugin);
+    }
 
     const percentage1 = new Setting(advDiv)
       .setName(t("settings_protectmodifypercentage"))
@@ -2745,27 +2859,31 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
     //////////////////////////////////////////////////
 
     const proDiv = containerEl.createEl("div");
-    generateProSettingsPart(
-      proDiv,
-      t,
-      this.app,
-      this.plugin,
-      () => this.plugin.saveSettings(),
-      onedriveFullAllowedToUsedDiv,
-      onedriveFullNotShowUpHintSetting,
-      googleDriveAllowedToUsedDiv,
-      googleDriveNotShowUpHintSetting,
-      boxAllowedToUsedDiv,
-      boxNotShowUpHintSetting,
-      pCloudAllowedToUsedDiv,
-      pCloudNotShowUpHintSetting,
-      yandexDiskAllowedToUsedDiv,
-      yandexDiskNotShowUpHintSetting,
-      koofrAllowedToUsedDiv,
-      koofrNotShowUpHintSetting,
-      azureBlobStorageAllowedToUsedDiv,
-      azureBlobStorageNotShowUpHintSetting
-    );
+    if (!isS3Only) {
+      (
+        require("../pro/src/settingsPro") as typeof import("../pro/src/settingsPro")
+      ).generateProSettingsPart(
+        proDiv,
+        t,
+        this.app,
+        this.plugin,
+        () => this.plugin.saveSettings(),
+        onedriveFullAllowedToUsedDiv,
+        onedriveFullNotShowUpHintSetting,
+        googleDriveAllowedToUsedDiv,
+        googleDriveNotShowUpHintSetting,
+        boxAllowedToUsedDiv,
+        boxNotShowUpHintSetting,
+        pCloudAllowedToUsedDiv,
+        pCloudNotShowUpHintSetting,
+        yandexDiskAllowedToUsedDiv,
+        yandexDiskNotShowUpHintSetting,
+        koofrAllowedToUsedDiv,
+        koofrNotShowUpHintSetting,
+        azureBlobStorageAllowedToUsedDiv,
+        azureBlobStorageNotShowUpHintSetting
+      );
+    }
 
     //////////////////////////////////////////////////
     // below for debug
@@ -2837,6 +2955,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_syncplans_button_1_only_change"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           await exportVaultSyncPlansToFiles(
             this.plugin.db,
             this.app.vault,
@@ -2850,6 +2969,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_syncplans_button_5_only_change"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           await exportVaultSyncPlansToFiles(
             this.plugin.db,
             this.app.vault,
@@ -2863,6 +2983,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_syncplans_button_1"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           await exportVaultSyncPlansToFiles(
             this.plugin.db,
             this.app.vault,
@@ -2876,6 +2997,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_syncplans_button_5"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           await exportVaultSyncPlansToFiles(
             this.plugin.db,
             this.app.vault,
@@ -2889,6 +3011,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_syncplans_button_all"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           await exportVaultSyncPlansToFiles(
             this.plugin.db,
             this.app.vault,
@@ -2906,6 +3029,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_delsyncplans_button"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           await clearAllSyncPlanRecords(this.plugin.db);
           new Notice(t("settings_delsyncplans_notice"));
         });
@@ -2917,6 +3041,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_delprevsync_button"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           await clearAllPrevSyncRecordByVault(
             this.plugin.db,
             this.plugin.vaultRandomID
@@ -2931,6 +3056,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_profiler_results_button_all"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           await exportVaultProfilerResultsToFiles(
             this.plugin.db,
             this.app.vault,
@@ -3003,6 +3129,7 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_outputbasepathvaultid_button"));
         button.onClick(async () => {
+          await this.plugin.ensureDBReady();
           new Notice(this.plugin.getVaultBasePath());
           new Notice(this.plugin.vaultRandomID);
         });

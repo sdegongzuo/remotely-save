@@ -2,7 +2,7 @@ import { nanoid } from "nanoid";
 import PQueue from "p-queue";
 import type { Entity } from "../../src/baseTypes";
 import { FakeFs } from "../../src/fsAll";
-import { unixTimeToStr } from "../../src/misc";
+import { createSingleFlight, unixTimeToStr } from "../../src/misc";
 import {
   COMMAND_CALLBACK_YANDEXDISK,
   YANDEXDISK_CLIENT_ID,
@@ -293,27 +293,33 @@ export class FakeFsYandexDisk extends FakeFs {
     }
   }
 
+  refreshSingleFlight = createSingleFlight<string>();
+
   async _getAccessToken() {
     if (this.yandexDiskConfig.refreshToken === "") {
       throw Error("The user has not manually auth yet.");
     }
 
-    const ts = Date.now();
-    const comp = this.yandexDiskConfig.accessTokenExpiresAtTimeMs > ts;
-    // console.debug(`this.yandexDiskConfig.accessTokenExpiresAtTimeMs=${this.yandexDiskConfig.accessTokenExpiresAtTimeMs},ts=${ts},comp=${comp}`)
-    if (comp) {
+    if (this.yandexDiskConfig.accessTokenExpiresAtTimeMs > Date.now()) {
       return this.yandexDiskConfig.accessToken;
     }
 
-    // refresh
-    const k = await sendRefreshTokenReq(this.yandexDiskConfig.refreshToken);
-    this.yandexDiskConfig.accessToken = k.access_token;
-    this.yandexDiskConfig.accessTokenExpiresInMs = k.expires_in * 1000;
-    this.yandexDiskConfig.accessTokenExpiresAtTimeMs =
-      ts + k.expires_in * 1000 - 60 * 2 * 1000;
-    await this.saveUpdatedConfigFunc();
-    console.info("Yandex Disk accessToken updated");
-    return this.yandexDiskConfig.accessToken;
+    return await this.refreshSingleFlight(async () => {
+      const ts = Date.now();
+      if (this.yandexDiskConfig.accessTokenExpiresAtTimeMs > ts) {
+        return this.yandexDiskConfig.accessToken;
+      }
+
+      // refresh
+      const k = await sendRefreshTokenReq(this.yandexDiskConfig.refreshToken);
+      this.yandexDiskConfig.accessToken = k.access_token;
+      this.yandexDiskConfig.accessTokenExpiresInMs = k.expires_in * 1000;
+      this.yandexDiskConfig.accessTokenExpiresAtTimeMs =
+        ts + k.expires_in * 1000 - 60 * 2 * 1000;
+      await this.saveUpdatedConfigFunc();
+      console.info("Yandex Disk accessToken updated");
+      return this.yandexDiskConfig.accessToken;
+    });
   }
 
   async walk(): Promise<Entity[]> {

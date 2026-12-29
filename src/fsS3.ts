@@ -1,163 +1,23 @@
-import { Buffer } from "buffer";
 import * as path from "path";
-import { Readable } from "stream";
-import type { PutObjectCommandInput, _Object } from "@aws-sdk/client-s3";
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  type HeadObjectCommandOutput,
-  ListObjectsV2Command,
-  type ListObjectsV2CommandInput,
-  PutObjectCommand,
-  S3Client,
-} from "@aws-sdk/client-s3";
-import { Upload } from "@aws-sdk/lib-storage";
-import type { HttpHandlerOptions } from "@aws-sdk/types";
-import {
-  FetchHttpHandler,
-  type FetchHttpHandlerOptions,
-} from "@smithy/fetch-http-handler";
-// @ts-ignore
-import { requestTimeout } from "@smithy/fetch-http-handler/dist-es/request-timeout";
-import { type HttpRequest, HttpResponse } from "@smithy/protocol-http";
-import { buildQueryString } from "@smithy/querystring-builder";
 // biome-ignore lint/suspicious/noShadowRestrictedNames: <explanation>
 import AggregateError from "aggregate-error";
-import * as mime from "mime-types";
-import { Platform, type RequestUrlParam, requestUrl } from "obsidian";
 import PQueue from "p-queue";
-import { DEFAULT_CONTENT_TYPE, type S3Config } from "./baseTypes";
-import { VALID_REQURL } from "./baseTypesObs";
-import { bufferToArrayBuffer, getFolderLevels } from "./misc";
+import { DEFAULT_CONTENT_TYPE, type Entity, type S3Config } from "./baseTypes";
+import { DEFAULT_S3_CONFIG } from "./defaultConfigs";
+import { FakeFs, type RmBatchResult } from "./fsAll";
+import { lookupContentType } from "./mimeTypes";
+import { getFolderLevels } from "./misc";
+import {
+  MULTIPART_THRESHOLD_BYTES,
+  NativeS3Client,
+  type NativeS3ClientOptions,
+  S3HttpError,
+  type S3ListObjectsV2Result,
+  type S3ObjectEntry,
+  type S3PutObjectOptions,
+} from "./s3Client";
 
-import type { Entity } from "./baseTypes";
-import { FakeFs } from "./fsAll";
-
-////////////////////////////////////////////////////////////////////////////////
-// special handler using Obsidian requestUrl
-////////////////////////////////////////////////////////////////////////////////
-
-/**
- * This is close to origin implementation of FetchHttpHandler
- * https://github.com/aws/aws-sdk-js-v3/blob/main/packages/fetch-http-handler/src/fetch-http-handler.ts
- * that is released under Apache 2 License.
- * But this uses Obsidian requestUrl instead.
- */
-class ObsHttpHandler extends FetchHttpHandler {
-  requestTimeoutInMs: number | undefined;
-  reverseProxyNoSignUrl: string | undefined;
-  constructor(
-    options?: FetchHttpHandlerOptions,
-    reverseProxyNoSignUrl?: string
-  ) {
-    super(options);
-    this.requestTimeoutInMs =
-      options === undefined ? undefined : options.requestTimeout;
-    this.reverseProxyNoSignUrl = reverseProxyNoSignUrl;
-  }
-  async handle(
-    request: HttpRequest,
-    { abortSignal }: HttpHandlerOptions = {}
-  ): Promise<{ response: HttpResponse }> {
-    if (abortSignal?.aborted) {
-      const abortError = new Error("Request aborted");
-      abortError.name = "AbortError";
-      return Promise.reject(abortError);
-    }
-
-    let path = request.path;
-    if (request.query) {
-      const queryString = buildQueryString(request.query);
-      if (queryString) {
-        path += `?${queryString}`;
-      }
-    }
-
-    const { port, method } = request;
-    let url = `${request.protocol}//${request.hostname}${
-      port ? `:${port}` : ""
-    }${path}`;
-    if (
-      this.reverseProxyNoSignUrl !== undefined &&
-      this.reverseProxyNoSignUrl !== ""
-    ) {
-      const urlObj = new URL(url);
-      urlObj.host = this.reverseProxyNoSignUrl;
-      url = urlObj.href;
-    }
-    const body =
-      method === "GET" || method === "HEAD" ? undefined : request.body;
-
-    const transformedHeaders: Record<string, string> = {};
-    for (const key of Object.keys(request.headers)) {
-      const keyLower = key.toLowerCase();
-      if (keyLower === "host" || keyLower === "content-length") {
-        continue;
-      }
-      transformedHeaders[keyLower] = request.headers[key];
-    }
-
-    let contentType: string | undefined = undefined;
-    if (transformedHeaders["content-type"] !== undefined) {
-      contentType = transformedHeaders["content-type"];
-    }
-
-    let transformedBody: any = body;
-    if (ArrayBuffer.isView(body)) {
-      transformedBody = bufferToArrayBuffer(body);
-    }
-
-    const param: RequestUrlParam = {
-      body: transformedBody,
-      headers: transformedHeaders,
-      method: method,
-      url: url,
-      contentType: contentType,
-    };
-
-    const raceOfPromises = [
-      requestUrl(param).then((rsp) => {
-        const headers = rsp.headers;
-        const headersLower: Record<string, string> = {};
-        for (const key of Object.keys(headers)) {
-          headersLower[key.toLowerCase()] = headers[key];
-        }
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new Uint8Array(rsp.arrayBuffer));
-            controller.close();
-          },
-        });
-        return {
-          response: new HttpResponse({
-            headers: headersLower,
-            statusCode: rsp.status,
-            body: stream,
-          }),
-        };
-      }),
-      requestTimeout(this.requestTimeoutInMs),
-    ];
-
-    if (abortSignal) {
-      raceOfPromises.push(
-        new Promise<never>((resolve, reject) => {
-          abortSignal.onabort = () => {
-            const abortError = new Error("Request aborted");
-            abortError.name = "AbortError";
-            reject(abortError);
-          };
-        })
-      );
-    }
-    return Promise.race(raceOfPromises);
-  }
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// other stuffs
-////////////////////////////////////////////////////////////////////////////////
+export { DEFAULT_S3_CONFIG };
 
 export const simpleTransRemotePrefix = (x: string) => {
   if (x === undefined) {
@@ -176,95 +36,15 @@ export const simpleTransRemotePrefix = (x: string) => {
   return y;
 };
 
-export const DEFAULT_S3_CONFIG: S3Config = {
-  s3Endpoint: "",
-  s3Region: "",
-  s3AccessKeyID: "",
-  s3SecretAccessKey: "",
-  s3BucketName: "",
-  bypassCorsLocally: true,
-  partsConcurrency: 20,
-  forcePathStyle: false,
-  remotePrefix: "",
-  useAccurateMTime: false, // it causes money, disable by default
-  reverseProxyNoSignUrl: "",
-  generateFolderObject: false, // new version, by default not generate folders
-};
-
-/**
- * The Body of resp of aws GetObject has mix types
- * and we want to get ArrayBuffer here.
- * See https://github.com/aws/aws-sdk-js-v3/issues/1877
- * @param b The Body of GetObject
- * @returns Promise<ArrayBuffer>
- */
-const getObjectBodyToArrayBuffer = async (
-  b: Readable | ReadableStream | Blob | undefined
-) => {
-  if (b === undefined) {
-    throw Error(`ObjectBody is undefined and don't know how to deal with it`);
+export function normalizeEtag(etag: string | undefined): string {
+  if (!etag) {
+    return "";
   }
-  if (b instanceof Readable) {
-    return (await new Promise((resolve, reject) => {
-      const chunks: Uint8Array[] = [];
-      b.on("data", (chunk) => chunks.push(chunk));
-      b.on("error", reject);
-      b.on("end", () => resolve(bufferToArrayBuffer(Buffer.concat(chunks))));
-    })) as ArrayBuffer;
-  } else if (b instanceof ReadableStream) {
-    return await new Response(b, {}).arrayBuffer();
-  } else if (b instanceof Blob) {
-    return await b.arrayBuffer();
-  } else {
-    throw TypeError(`The type of ${b} is not one of the supported types`);
-  }
-};
-
-const getS3Client = (s3Config: S3Config) => {
-  let endpoint = s3Config.s3Endpoint;
-  if (!(endpoint.startsWith("http://") || endpoint.startsWith("https://"))) {
-    endpoint = `https://${endpoint}`;
-  }
-
-  let s3Client: S3Client;
-  if (VALID_REQURL && s3Config.bypassCorsLocally) {
-    s3Client = new S3Client({
-      region: s3Config.s3Region,
-      endpoint: endpoint,
-      forcePathStyle: s3Config.forcePathStyle,
-      credentials: {
-        accessKeyId: s3Config.s3AccessKeyID,
-        secretAccessKey: s3Config.s3SecretAccessKey,
-      },
-      requestHandler: new ObsHttpHandler(
-        undefined,
-        s3Config.reverseProxyNoSignUrl
-      ),
-    });
-  } else {
-    s3Client = new S3Client({
-      region: s3Config.s3Region,
-      endpoint: endpoint,
-      forcePathStyle: s3Config.forcePathStyle,
-      credentials: {
-        accessKeyId: s3Config.s3AccessKeyID,
-        secretAccessKey: s3Config.s3SecretAccessKey,
-      },
-    });
-  }
-
-  s3Client.middlewareStack.add(
-    (next, context) => (args) => {
-      (args.request as any).headers["cache-control"] = "no-cache";
-      return next(args);
-    },
-    {
-      step: "build",
-    }
-  );
-
-  return s3Client;
-};
+  return etag
+    .trim()
+    .replace(/^W\//i, "")
+    .replace(/^"+|"+$/g, "");
+}
 
 const getLocalNoPrefixPath = (
   fileOrFolderPathWithRemotePrefix: string,
@@ -292,7 +72,6 @@ const getRemoteWithPrefixPath = (
   }
   let key = fileOrFolderPath;
   if (fileOrFolderPath === "/" || fileOrFolderPath === "") {
-    // special
     key = remotePrefix;
   }
   if (!fileOrFolderPath.startsWith("/")) {
@@ -301,115 +80,89 @@ const getRemoteWithPrefixPath = (
   return key;
 };
 
-const fromS3ObjectToEntity = (
-  x: _Object,
-  remotePrefix: string,
-  mtimeRecords: Record<string, number>,
-  ctimeRecords: Record<string, number>
-) => {
-  // console.debug(`fromS3ObjectToEntity: ${x.Key!}, ${JSON.stringify(x,null,2)}`);
-  // S3 officially only supports seconds precision!!!!!
-  if (x.LastModified === undefined) {
-    throw Error(
-      `s3 object ${x.Key!} doesn't have LastModified value: ${JSON.stringify(
-        x
-      )}`
-    );
+const parseMTimeMetaValue = (rawVal: string | undefined): number => {
+  if (!rawVal) {
+    return 0;
   }
-  const mtimeSvr = Math.floor(x.LastModified.valueOf() / 1000.0) * 1000;
-  let mtimeCli = mtimeSvr;
-  if (x.Key! in mtimeRecords) {
-    const m2 = mtimeRecords[x.Key!];
-    if (m2 !== 0) {
-      // to be compatible with RClone, we read and store the time in seconds in new version!
-      if (m2 >= 1000000000000) {
-        // it's a millsecond, uploaded by old codes..
-        mtimeCli = m2;
-      } else {
-        // it's a second, uploaded by new codes of the plugin from March 24, 2024
-        mtimeCli = m2 * 1000;
-      }
-    }
+  const m2 = Math.floor(Number.parseFloat(rawVal));
+  if (!Number.isFinite(m2) || m2 <= 0) {
+    return 0;
   }
-  const key = getLocalNoPrefixPath(x.Key!, remotePrefix); // we remove prefix here
-  const r: Entity = {
-    key: key, // from s3's repsective, the keyRaw is the key, we will change it in decyption
-    keyRaw: key,
-    mtimeSvr: mtimeSvr,
-    mtimeCli: mtimeCli,
-    sizeRaw: x.Size!,
-    size: x.Size!, // from s3's repsective, the sizeRaw is the size, we will change it in decyption
-    etag: x.ETag,
-    synthesizedFolder: false,
-  };
-  return r;
+  // Compatible with both legacy ms values and RClone-compatible seconds values
+  return m2 >= 1_000_000_000_000 ? m2 : m2 * 1000;
 };
 
-const fromS3HeadObjectToEntity = (
-  fileOrFolderPathWithRemotePrefix: string,
-  x: HeadObjectCommandOutput,
+const fromS3ObjectToEntity = (
+  x: S3ObjectEntry,
   remotePrefix: string,
-  useAccurateMTime: boolean
-) => {
-  // console.debug(`fromS3HeadObjectToEntity: ${fileOrFolderPathWithRemotePrefix}: ${JSON.stringify(x,null,2)}`);
-  // S3 officially only supports seconds precision!!!!!
-  if (x.LastModified === undefined) {
+  mtimeRecordsMs: Record<string, number>
+): Entity => {
+  if (x.lastModified === undefined || Number.isNaN(x.lastModified.valueOf())) {
     throw Error(
-      `s3 object ${fileOrFolderPathWithRemotePrefix} doesn't have LastModified value: ${JSON.stringify(
-        x
-      )}`
+      `s3 object ${x.key} doesn't have LastModified value: ${JSON.stringify(x)}`
     );
   }
-  const mtimeSvr = Math.floor(x.LastModified.valueOf() / 1000.0) * 1000;
+  const mtimeSvr = Math.floor(x.lastModified.valueOf() / 1000.0) * 1000;
   let mtimeCli = mtimeSvr;
-  if (useAccurateMTime && x.Metadata !== undefined) {
-    const m2 = Math.floor(
-      Number.parseFloat(x.Metadata.mtime || x.Metadata.MTime || "0")
-    );
-    if (m2 !== 0) {
-      // to be compatible with RClone, we read and store the time in seconds in new version!
-      if (m2 >= 1000000000000) {
-        // it's a millsecond, uploaded by old codes..
-        mtimeCli = m2;
-      } else {
-        // it's a second, uploaded by new codes of the plugin from March 24, 2024
-        mtimeCli = m2 * 1000;
-      }
-    }
+  if (x.key in mtimeRecordsMs && mtimeRecordsMs[x.key] > 0) {
+    mtimeCli = mtimeRecordsMs[x.key];
   }
-  // console.debug(
-  //   `fromS3HeadObjectToEntity, fileOrFolderPathWithRemotePrefix=${fileOrFolderPathWithRemotePrefix}, remotePrefix=${remotePrefix}, x=${JSON.stringify(
-  //     x
-  //   )} `
-  // );
-  const key = getLocalNoPrefixPath(
-    fileOrFolderPathWithRemotePrefix,
-    remotePrefix
-  );
-  // console.debug(`fromS3HeadObjectToEntity, key=${key} after removing prefix`);
+  const key = getLocalNoPrefixPath(x.key, remotePrefix);
   return {
-    key: key,
+    key,
     keyRaw: key,
-    mtimeSvr: mtimeSvr,
-    mtimeCli: mtimeCli,
-    sizeRaw: x.ContentLength,
-    size: x.ContentLength,
-    etag: x.ETag,
+    mtimeSvr,
+    mtimeCli,
+    sizeRaw: x.size,
+    size: x.size,
+    etag: x.etag,
     synthesizedFolder: false,
-  } as Entity;
+  };
 };
+
+export interface S3PrevSyncHintItem {
+  etag: string;
+  mtimeCli: number;
+}
+
+const FIRST_PAGE_CACHE_TTL_MS = 60_000;
 
 export class FakeFsS3 extends FakeFs {
   s3Config: S3Config;
-  s3Client: S3Client;
+  s3Client: NativeS3Client;
   kind: "s3";
   synthFoldersCache: Record<string, Entity>;
-  constructor(s3Config: S3Config) {
+  private cachedFirstPage?: {
+    prefix: string;
+    result: S3ListObjectsV2Result;
+    fetchedAtMs: number;
+  };
+  private prevSyncETagMap?: Map<string, S3PrevSyncHintItem>;
+
+  constructor(s3Config: S3Config, clientOptions?: NativeS3ClientOptions) {
     super();
     this.s3Config = s3Config;
-    this.s3Client = getS3Client(s3Config);
+    this.s3Client = new NativeS3Client(s3Config, clientOptions);
     this.kind = "s3";
     this.synthFoldersCache = {};
+  }
+
+  /**
+   * Provide previous sync ETag -> mtimeCli hints so walk() with
+   * useAccurateMTime=true skips HeadObject for unchanged objects (O(N) -> O(Δ)).
+   */
+  setPrevSyncHint(prevEntities: Entity[]): void {
+    const map = new Map<string, S3PrevSyncHintItem>();
+    for (const e of prevEntities) {
+      const rawKey = e.keyRaw ?? e.keyEnc ?? e.key;
+      if (rawKey && e.etag && e.mtimeCli !== undefined && e.mtimeCli > 0) {
+        map.set(rawKey, {
+          etag: normalizeEtag(e.etag),
+          mtimeCli: e.mtimeCli,
+        });
+      }
+    }
+    this.prevSyncETagMap = map;
   }
 
   async walk(): Promise<Entity[]> {
@@ -430,119 +183,149 @@ export class FakeFsS3 extends FakeFs {
    * the input key contains basedir (prefix),
    * but the result doesn't contain it.
    */
-  async _walkFromRoot(prefixOfRawKeys: string | undefined, partial: boolean) {
-    const confCmd = {
-      Bucket: this.s3Config.s3BucketName,
-    } as ListObjectsV2CommandInput;
-    if (prefixOfRawKeys !== undefined && prefixOfRawKeys !== "") {
-      confCmd.Prefix = prefixOfRawKeys;
-    }
-    if (partial) {
-      confCmd.MaxKeys = 10; // no need to list more!
+  async _walkFromRoot(
+    prefixOfRawKeys: string | undefined,
+    partial: boolean
+  ): Promise<Entity[]> {
+    const normalizedPrefix = prefixOfRawKeys ?? "";
+
+    // S9: Reset synthFoldersCache at the start of every full walk to prevent stale folders
+    if (!partial) {
+      this.synthFoldersCache = {};
     }
 
-    const contents = [] as _Object[];
-    const mtimeRecords: Record<string, number> = {};
-    const ctimeRecords: Record<string, number> = {};
-    const partsConcurrency = partial ? 1 : this.s3Config.partsConcurrency;
+    const contents: S3ObjectEntry[] = [];
+    const mtimeRecordsMs: Record<string, number> = {};
+    const partsConcurrency = partial
+      ? 1
+      : Math.max(1, this.s3Config.partsConcurrency ?? 20);
     const queueHead = new PQueue({
       concurrency: partsConcurrency,
       autoStart: true,
     });
+    let headError: unknown = undefined;
     queueHead.on("error", (error) => {
+      if (headError === undefined) {
+        headError = error;
+      }
       queueHead.pause();
       queueHead.clear();
-      throw error;
     });
 
+    let continuationToken: string | undefined = undefined;
     let isTruncated = true;
-    do {
-      const rsp = await this.s3Client.send(new ListObjectsV2Command(confCmd));
+    let pageIndex = 0;
 
-      if (rsp.$metadata.httpStatusCode !== 200) {
+    do {
+      let rsp: S3ListObjectsV2Result;
+
+      // S7: Reuse first page prefetched by walkPartial() (e.g. during isPasswordOk())
+      if (
+        !partial &&
+        pageIndex === 0 &&
+        this.cachedFirstPage !== undefined &&
+        this.cachedFirstPage.prefix === normalizedPrefix &&
+        Date.now() - this.cachedFirstPage.fetchedAtMs <= FIRST_PAGE_CACHE_TTL_MS
+      ) {
+        rsp = this.cachedFirstPage.result;
+        this.cachedFirstPage = undefined;
+      } else {
+        rsp = await this.s3Client.listObjectsV2({
+          prefix: normalizedPrefix !== "" ? normalizedPrefix : undefined,
+          continuationToken,
+        });
+        if (partial && pageIndex === 0) {
+          this.cachedFirstPage = {
+            prefix: normalizedPrefix,
+            result: rsp,
+            fetchedAtMs: Date.now(),
+          };
+        }
+      }
+
+      if (rsp.status !== 200) {
         throw Error("some thing bad while listing remote!");
       }
-      if (rsp.Contents === undefined) {
+      if (!rsp.contents || rsp.contents.length === 0) {
         break;
       }
-      contents.push(...rsp.Contents);
+      contents.push(...rsp.contents);
 
-      if (this.s3Config.useAccurateMTime) {
-        // head requests of all objects, love it
-        for (const content of rsp.Contents) {
+      // S7: On partial walk (password check), skip expensive per-object HeadObject.
+      // On full walk with useAccurateMTime, only HeadObject when ETag is new or changed!
+      if (!partial && this.s3Config.useAccurateMTime) {
+        for (const content of rsp.contents) {
+          const localKey = getLocalNoPrefixPath(content.key, normalizedPrefix);
+          const prevHint = this.prevSyncETagMap?.get(localKey);
+          const remoteNormEtag = normalizeEtag(content.etag);
+
+          if (
+            prevHint !== undefined &&
+            remoteNormEtag !== "" &&
+            prevHint.etag === remoteNormEtag
+          ) {
+            mtimeRecordsMs[content.key] = prevHint.mtimeCli;
+            continue;
+          }
+
           queueHead.add(async () => {
-            const rspHead = await this.s3Client.send(
-              new HeadObjectCommand({
-                Bucket: this.s3Config.s3BucketName,
-                Key: content.Key,
-              })
-            );
-            if (rspHead.$metadata.httpStatusCode !== 200) {
+            const rspHead = await this.s3Client.headObject(content.key);
+            if (rspHead.status !== 200) {
               throw Error("some thing bad while heading single object!");
             }
-            if (rspHead.Metadata === undefined) {
-              // pass
-            } else {
-              mtimeRecords[content.Key!] = Math.floor(
-                Number.parseFloat(
-                  rspHead.Metadata.mtime || rspHead.Metadata.MTime || "0"
-                )
-              );
-              ctimeRecords[content.Key!] = Math.floor(
-                Number.parseFloat(
-                  rspHead.Metadata.ctime || rspHead.Metadata.CTime || "0"
-                )
-              );
+            const parsedMtime = parseMTimeMetaValue(
+              rspHead.metadata["mtime"] ?? rspHead.metadata["MTime"]
+            );
+            if (parsedMtime > 0) {
+              mtimeRecordsMs[content.key] = parsedMtime;
             }
           });
         }
       }
 
+      pageIndex += 1;
+
       if (partial) {
-        // do not loop over
         isTruncated = false;
       } else {
-        // loop over
-        isTruncated = rsp.IsTruncated ?? false;
-        confCmd.ContinuationToken = rsp.NextContinuationToken;
-        if (
-          isTruncated &&
-          (confCmd.ContinuationToken === undefined ||
-            confCmd.ContinuationToken === "")
-        ) {
+        isTruncated = rsp.isTruncated;
+        continuationToken = rsp.nextContinuationToken;
+        if (isTruncated && !continuationToken) {
           throw Error("isTruncated is true but no continuationToken provided");
         }
       }
     } while (isTruncated);
 
-    // wait for any head requests
     await queueHead.onIdle();
+    if (headError !== undefined) {
+      throw headError;
+    }
 
-    // ensemble fake rsp
-    // in the end, we need to transform the response list
-    // back to the local contents-alike list
     const res: Entity[] = [];
-    const realEnrities = new Set<string>();
+    const realEntities = new Set<string>();
+    const targetSynthCache: Record<string, Entity> = partial
+      ? {}
+      : this.synthFoldersCache;
+
     for (const remoteObj of contents) {
       const remoteEntity = fromS3ObjectToEntity(
         remoteObj,
-        this.s3Config.remotePrefix ?? "",
-        mtimeRecords,
-        ctimeRecords
+        normalizedPrefix,
+        mtimeRecordsMs
       );
-      realEnrities.add(remoteEntity.key!);
+      realEntities.add(remoteEntity.key!);
       res.push(remoteEntity);
 
       for (const f of getFolderLevels(remoteEntity.key!, true)) {
-        if (realEnrities.has(f)) {
-          delete this.synthFoldersCache[f];
+        if (realEntities.has(f)) {
+          delete targetSynthCache[f];
           continue;
         }
         if (
-          !this.synthFoldersCache.hasOwnProperty(f) ||
-          remoteEntity.mtimeSvr! >= this.synthFoldersCache[f].mtimeSvr!
+          !Object.prototype.hasOwnProperty.call(targetSynthCache, f) ||
+          remoteEntity.mtimeSvr! >= targetSynthCache[f].mtimeSvr!
         ) {
-          this.synthFoldersCache[f] = {
+          targetSynthCache[f] = {
             key: f,
             keyRaw: f,
             size: 0,
@@ -557,28 +340,24 @@ export class FakeFsS3 extends FakeFs {
         }
       }
     }
-    for (const key of Object.keys(this.synthFoldersCache)) {
-      res.push(this.synthFoldersCache[key]);
+
+    for (const key of Object.keys(targetSynthCache)) {
+      res.push(targetSynthCache[key]);
     }
     return res;
   }
 
   async stat(key: string): Promise<Entity> {
-    if (this.synthFoldersCache.hasOwnProperty(key)) {
+    if (Object.prototype.hasOwnProperty.call(this.synthFoldersCache, key)) {
       return this.synthFoldersCache[key];
     }
-    let keyFullPath = key;
-    keyFullPath = getRemoteWithPrefixPath(
-      keyFullPath,
+    const keyFullPath = getRemoteWithPrefixPath(
+      key,
       this.s3Config.remotePrefix ?? ""
     );
     return await this._statFromRoot(keyFullPath);
   }
 
-  /**
-   * the input key contains basedir (prefix),
-   * but the result doesn't contain it.
-   */
   async _statFromRoot(key: string): Promise<Entity> {
     if (
       this.s3Config.remotePrefix !== undefined &&
@@ -587,19 +366,31 @@ export class FakeFsS3 extends FakeFs {
     ) {
       throw Error(`_statFromRoot should only accept prefix-ed path`);
     }
-    const res = await this.s3Client.send(
-      new HeadObjectCommand({
-        Bucket: this.s3Config.s3BucketName,
-        Key: key,
-      })
-    );
-
-    return fromS3HeadObjectToEntity(
+    const res = await this.s3Client.headObject(key);
+    const mtimeSvr = Math.floor(res.lastModified.valueOf() / 1000.0) * 1000;
+    let mtimeCli = mtimeSvr;
+    if (this.s3Config.useAccurateMTime) {
+      const parsed = parseMTimeMetaValue(
+        res.metadata["mtime"] ?? res.metadata["MTime"]
+      );
+      if (parsed > 0) {
+        mtimeCli = parsed;
+      }
+    }
+    const localKey = getLocalNoPrefixPath(
       key,
-      res,
-      this.s3Config.remotePrefix ?? "",
-      this.s3Config.useAccurateMTime ?? false
+      this.s3Config.remotePrefix ?? ""
     );
+    return {
+      key: localKey,
+      keyRaw: localKey,
+      mtimeSvr,
+      mtimeCli,
+      sizeRaw: res.contentLength,
+      size: res.contentLength,
+      etag: res.etag,
+      synthesizedFolder: false,
+    };
   }
 
   async mkdir(key: string, mtime?: number, ctime?: number): Promise<Entity> {
@@ -609,8 +400,8 @@ export class FakeFsS3 extends FakeFs {
 
     const generateFolderObject = this.s3Config.generateFolderObject ?? false;
     if (!generateFolderObject) {
-      const synth = {
-        key: key,
+      const synth: Entity = {
+        key,
         keyRaw: key,
         size: 0,
         sizeRaw: 0,
@@ -630,7 +421,11 @@ export class FakeFsS3 extends FakeFs {
     return await this._mkdirFromRoot(uploadFile, mtime, ctime);
   }
 
-  async _mkdirFromRoot(key: string, mtime?: number, ctime?: number) {
+  async _mkdirFromRoot(
+    key: string,
+    mtime?: number,
+    ctime?: number
+  ): Promise<Entity> {
     if (
       this.s3Config.remotePrefix !== undefined &&
       this.s3Config.remotePrefix !== "" &&
@@ -639,56 +434,72 @@ export class FakeFsS3 extends FakeFs {
       throw Error(`_mkdirFromRoot should only accept prefix-ed path`);
     }
 
-    const contentType = DEFAULT_CONTENT_TYPE;
-    const p: PutObjectCommandInput = {
-      Bucket: this.s3Config.s3BucketName,
-      Key: key,
-      Body: "",
-      ContentType: contentType,
-      ContentLength: 0, // interesting we need to set this to avoid the warning
-    };
     const metadata: Record<string, string> = {};
     if (mtime !== undefined && mtime !== 0) {
-      metadata["MTime"] = `${mtime / 1000.0}`;
+      metadata["mtime"] = `${mtime / 1000.0}`;
     }
     if (ctime !== undefined && ctime !== 0) {
-      metadata["CTime"] = `${ctime / 1000.0}`;
+      metadata["ctime"] = `${ctime / 1000.0}`;
     }
-    if (Object.keys(metadata).length > 0) {
-      p["Metadata"] = metadata;
-    }
-    await this.s3Client.send(new PutObjectCommand(p));
-    return await this._statFromRoot(key);
+
+    // S6: Construct Entity directly from PUT response headers without extra HeadObject RTT
+    const putRes = await this.s3Client.putObject(key, new ArrayBuffer(0), {
+      contentType: DEFAULT_CONTENT_TYPE,
+      metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
+    });
+
+    const mtimeSvr = Math.floor(putRes.dateMs / 1000.0) * 1000;
+    const mtimeCli =
+      this.s3Config.useAccurateMTime && mtime !== undefined && mtime > 0
+        ? Math.floor(mtime / 1000.0) * 1000
+        : mtimeSvr;
+    const localKey = getLocalNoPrefixPath(
+      key,
+      this.s3Config.remotePrefix ?? ""
+    );
+    return {
+      key: localKey,
+      keyRaw: localKey,
+      mtimeSvr,
+      mtimeCli,
+      sizeRaw: 0,
+      size: 0,
+      etag: putRes.etag,
+      synthesizedFolder: false,
+    };
   }
 
   async writeFile(
     key: string,
     content: ArrayBuffer,
     mtime: number,
-    ctime: number
+    ctime: number,
+    options?: Pick<S3PutObjectOptions, "ifMatch" | "ifNoneMatch">
   ): Promise<Entity> {
     const uploadFile = getRemoteWithPrefixPath(
       key,
       this.s3Config.remotePrefix ?? ""
     );
-    const res = await this._writeFileFromRoot(
+    return await this._writeFileFromRoot(
       uploadFile,
       content,
       mtime,
-      ctime
+      ctime,
+      options
     );
-    return res;
   }
 
   /**
-   * the input key contains basedir (prefix),
-   * but the result doesn't contain it.
+   * S6: Direct PutObject for < 5 MiB, MultipartUpload for >= 5 MiB.
+   * Constructs returned Entity from PUT/Complete response headers (1 RTT, no post-upload HeadObject).
+   * S9: Supports optional Conditional Put (If-Match / If-None-Match) throwing S3HttpError(412) on conflict.
    */
   async _writeFileFromRoot(
     key: string,
     content: ArrayBuffer,
     mtime: number,
-    ctime: number
+    ctime: number,
+    options?: Pick<S3PutObjectOptions, "ifMatch" | "ifNoneMatch">
   ): Promise<Entity> {
     if (
       this.s3Config.remotePrefix !== undefined &&
@@ -698,36 +509,52 @@ export class FakeFsS3 extends FakeFs {
       throw Error(`_writeFileFromRoot should only accept prefix-ed path`);
     }
 
-    const bytesIn5MB = 5242880;
-    const body = new Uint8Array(content);
+    const contentType = lookupContentType(key, DEFAULT_CONTENT_TYPE);
+    const metadata: Record<string, string> = {
+      mtime: `${mtime / 1000.0}`,
+      ctime: `${ctime / 1000.0}`,
+    };
 
-    let contentType = DEFAULT_CONTENT_TYPE;
-    contentType =
-      mime.contentType(mime.lookup(key) || DEFAULT_CONTENT_TYPE) ||
-      DEFAULT_CONTENT_TYPE;
+    const putOpts: S3PutObjectOptions = {
+      contentType,
+      metadata,
+    };
+    if (options?.ifMatch && this.s3Client.preset.supportsConditionalPut) {
+      putOpts.ifMatch = options.ifMatch;
+    }
+    if (options?.ifNoneMatch && this.s3Client.preset.supportsConditionalPut) {
+      putOpts.ifNoneMatch = options.ifNoneMatch;
+    }
 
-    const upload = new Upload({
-      client: this.s3Client,
-      queueSize: this.s3Config.partsConcurrency, // concurrency
-      partSize: bytesIn5MB, // minimal 5MB by default
-      leavePartsOnError: false,
-      params: {
-        Bucket: this.s3Config.s3BucketName,
-        Key: key,
-        Body: body,
-        ContentType: contentType,
-        Metadata: {
-          MTime: `${mtime / 1000.0}`,
-          CTime: `${ctime / 1000.0}`,
-        },
-      },
-    });
-    upload.on("httpUploadProgress", (progress) => {
-      // console.info(progress);
-    });
-    await upload.done();
+    const putRes =
+      content.byteLength >= MULTIPART_THRESHOLD_BYTES
+        ? await this.s3Client.multipartUpload(key, content, {
+            ...putOpts,
+            partSize: MULTIPART_THRESHOLD_BYTES,
+            concurrency: this.s3Config.partsConcurrency ?? 20,
+          })
+        : await this.s3Client.putObject(key, content, putOpts);
 
-    return await this._statFromRoot(key);
+    const mtimeSvr = Math.floor(putRes.dateMs / 1000.0) * 1000;
+    const mtimeCli =
+      this.s3Config.useAccurateMTime && mtime > 0
+        ? Math.floor(mtime / 1000.0) * 1000
+        : mtimeSvr;
+    const localKey = getLocalNoPrefixPath(
+      key,
+      this.s3Config.remotePrefix ?? ""
+    );
+
+    return {
+      key: localKey,
+      keyRaw: localKey,
+      mtimeSvr,
+      mtimeCli,
+      sizeRaw: content.byteLength,
+      size: content.byteLength,
+      etag: putRes.etag,
+      synthesizedFolder: false,
+    };
   }
 
   async readFile(key: string): Promise<ArrayBuffer> {
@@ -738,7 +565,6 @@ export class FakeFsS3 extends FakeFs {
       key,
       this.s3Config.remotePrefix ?? ""
     );
-
     return await this._readFileFromRoot(downloadFile);
   }
 
@@ -750,14 +576,9 @@ export class FakeFsS3 extends FakeFs {
     ) {
       throw Error(`_readFileFromRoot should only accept prefix-ed path`);
     }
-    const data = await this.s3Client.send(
-      new GetObjectCommand({
-        Bucket: this.s3Config.s3BucketName,
-        Key: key,
-      })
-    );
-    const bodyContents = await getObjectBodyToArrayBuffer(data.Body);
-    return bodyContents;
+    // S6: Zero-copy ArrayBuffer pass-through
+    const data = await this.s3Client.getObject(key);
+    return data.body;
   }
 
   async rename(key1: string, key2: string): Promise<void> {
@@ -770,27 +591,19 @@ export class FakeFsS3 extends FakeFs {
     }
 
     if (key.endsWith("/")) {
-      if (this.synthFoldersCache.hasOwnProperty(key)) {
+      if (Object.prototype.hasOwnProperty.call(this.synthFoldersCache, key)) {
         delete this.synthFoldersCache[key];
         return;
       }
 
-      // in s3 the folder may not exist, so we make our best effort.
-      // do NOT read this.s3Config.generateFolderObject
-      // because the folder might be generated by previous setting
+      // Folder object may not exist on S3; best effort delete
       try {
         const remoteFileName = getRemoteWithPrefixPath(
           key,
           this.s3Config.remotePrefix ?? ""
         );
-
-        await this.s3Client.send(
-          new DeleteObjectCommand({
-            Bucket: this.s3Config.s3BucketName,
-            Key: remoteFileName,
-          })
-        );
-      } catch (e) {
+        await this.s3Client.deleteObject(remoteFileName);
+      } catch {
         // pass
       }
     } else {
@@ -798,48 +611,140 @@ export class FakeFsS3 extends FakeFs {
         key,
         this.s3Config.remotePrefix ?? ""
       );
+      await this.s3Client.deleteObject(remoteFileName);
+    }
+  }
 
-      await this.s3Client.send(
-        new DeleteObjectCommand({
-          Bucket: this.s3Config.s3BucketName,
-          Key: remoteFileName,
-        })
-      );
+  /**
+   * S8: Native S3 DeleteObjects batch deletion (up to 1,000 keys per POST ?delete RTT).
+   * Falls back to concurrent single DeleteObject if a third-party S3 server rejects ?delete.
+   */
+  async rmBatch(keys: string[]): Promise<RmBatchResult> {
+    const deleted: string[] = [];
+    const errors: { key: string; message: string }[] = [];
+    const remotePrefix = this.s3Config.remotePrefix ?? "";
+
+    const remoteKeysToDelete: string[] = [];
+    const remoteToLocal = new Map<string, string>();
+
+    for (const key of keys) {
+      if (key === "/" || key === "") {
+        continue;
+      }
+      if (
+        key.endsWith("/") &&
+        Object.prototype.hasOwnProperty.call(this.synthFoldersCache, key)
+      ) {
+        delete this.synthFoldersCache[key];
+        deleted.push(key);
+        continue;
+      }
+      // If generateFolderObject is false and key is a folder not in cache, skip blind remote delete
+      if (key.endsWith("/") && !(this.s3Config.generateFolderObject ?? false)) {
+        deleted.push(key);
+        continue;
+      }
+      const remoteKey = getRemoteWithPrefixPath(key, remotePrefix);
+      remoteKeysToDelete.push(remoteKey);
+      remoteToLocal.set(remoteKey, key);
     }
 
-    // TODO: do we need to delete folder recursively?
-    // maybe we should not
-    // because the outer sync algorithm should do that
-    // (await this._walkFromRoot(remoteFileName)).map(...)
+    if (remoteKeysToDelete.length === 0) {
+      return { deleted, errors };
+    }
+
+    if (
+      remoteKeysToDelete.length === 1 ||
+      !this.s3Client.preset.supportsDeleteObjects
+    ) {
+      for (const rk of remoteKeysToDelete) {
+        const localKey = remoteToLocal.get(rk) ?? rk;
+        try {
+          await this.rm(localKey);
+          deleted.push(localKey);
+        } catch (err: any) {
+          errors.push({
+            key: localKey,
+            message: err?.message ?? String(err),
+          });
+        }
+      }
+      return { deleted, errors };
+    }
+
+    try {
+      const res = await this.s3Client.deleteObjects(remoteKeysToDelete);
+      for (const dk of res.deleted) {
+        deleted.push(
+          remoteToLocal.get(dk) ?? getLocalNoPrefixPath(dk, remotePrefix)
+        );
+      }
+      for (const errItem of res.errors) {
+        const localKey =
+          remoteToLocal.get(errItem.key) ??
+          (errItem.key.startsWith(remotePrefix)
+            ? getLocalNoPrefixPath(errItem.key, remotePrefix)
+            : errItem.key);
+        // Folder objects might not exist on S3; ignore NoSuchKey on folders
+        if (localKey.endsWith("/") && errItem.code === "NoSuchKey") {
+          deleted.push(localKey);
+        } else {
+          errors.push({
+            key: localKey,
+            message: `${errItem.code}: ${errItem.message}`,
+          });
+        }
+      }
+      return { deleted, errors };
+    } catch (err) {
+      // Fallback to single DeleteObject if server does not implement POST ?delete
+      if (
+        err instanceof S3HttpError &&
+        (err.status === 405 || err.status === 501)
+      ) {
+        const queue = new PQueue({
+          concurrency: Math.max(1, this.s3Config.partsConcurrency ?? 10),
+        });
+        await Promise.all(
+          remoteKeysToDelete.map((rk) =>
+            queue.add(async () => {
+              const localKey = remoteToLocal.get(rk) ?? rk;
+              try {
+                await this.rm(localKey);
+                deleted.push(localKey);
+              } catch (singleErr: any) {
+                errors.push({
+                  key: localKey,
+                  message: singleErr?.message ?? String(singleErr),
+                });
+              }
+            })
+          )
+        );
+        return { deleted, errors };
+      }
+      throw err;
+    }
   }
 
   async checkConnect(callbackFunc?: any): Promise<boolean> {
     try {
-      // const results = await this.s3Client.send(
-      //   new HeadBucketCommand({ Bucket: this.s3Config.s3BucketName })
-      // );
-      // very simplified version of listing objects
-      const confCmd = {
-        Bucket: this.s3Config.s3BucketName,
-      } as ListObjectsV2CommandInput;
-      const results = await this.s3Client.send(
-        new ListObjectsV2Command(confCmd)
-      );
+      // S10: Use MaxKeys=1 instead of fetching up to 1,000 objects on connectivity check
+      const results = await this.s3Client.listObjectsV2({
+        prefix: this.s3Config.remotePrefix || undefined,
+        maxKeys: 1,
+      });
 
-      if (
-        results === undefined ||
-        results.$metadata === undefined ||
-        results.$metadata.httpStatusCode === undefined
-      ) {
-        throw Error("results or $metadata or httStatusCode is undefined");
-      }
-      if (results.$metadata.httpStatusCode !== 200) {
+      if (results === undefined || results.status !== 200) {
         throw Error(`not 200 httpStatusCode`);
       }
     } catch (err: any) {
       console.debug(err);
       if (callbackFunc !== undefined) {
-        if (this.s3Config.s3Endpoint.contains(this.s3Config.s3BucketName)) {
+        if (
+          this.s3Config.s3BucketName &&
+          this.s3Config.s3Endpoint.includes(this.s3Config.s3BucketName)
+        ) {
           const err2 = new AggregateError([
             err,
             new Error(

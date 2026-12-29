@@ -2,8 +2,8 @@ import * as path from "path";
 import type { Vault } from "obsidian";
 
 import emojiRegex from "emoji-regex";
-import { base32 } from "rfc4648";
-import XRegExp from "xregexp";
+import PQueue from "p-queue";
+import { base32, base64url } from "rfc4648";
 
 declare global {
   interface Window {
@@ -156,14 +156,22 @@ export const base64ToBase64url = (a: string, pad = false) => {
  * so we need to write the regrex in a form that \p{C} minus \p{Cs}
  * @param a
  */
+const INVALID_TEXT_REGEX = /\p{Cc}|\p{Cf}|\p{Co}|\p{Cn}|\p{Zl}|\p{Zp}/u;
+
+export const compileUnicodeRegex = (pattern: string): RegExp => {
+  try {
+    return new RegExp(pattern, "u");
+  } catch {
+    return new RegExp(pattern);
+  }
+};
+
 export const isVaildText = (a: string) => {
   if (a === undefined) {
     return false;
   }
   // If the regex matches, the string is invalid.
-  return !XRegExp("\\p{Cc}|\\p{Cf}|\\p{Co}|\\p{Cn}|\\p{Zl}|\\p{Zp}", "A").test(
-    a
-  );
+  return !INVALID_TEXT_REGEX.test(a);
 };
 
 /**
@@ -533,6 +541,105 @@ export const stringToFragment = (string: string) => {
 export const delay = (ms: number) =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
+export const createSingleFlight = <T>() => {
+  let inFlight: Promise<T> | undefined = undefined;
+  return async (fn: () => Promise<T>): Promise<T> => {
+    if (inFlight !== undefined) {
+      return await inFlight;
+    }
+    const p = fn();
+    inFlight = p;
+    try {
+      return await p;
+    } finally {
+      if (inFlight === p) {
+        inFlight = undefined;
+      }
+    }
+  };
+};
+
+export const generatePkceCodes = async () => {
+  const cryptoObj = globalThis.crypto ?? window.crypto;
+  const randomBytes = cryptoObj.getRandomValues(new Uint8Array(32));
+  const verifier = base64url.stringify(randomBytes, { pad: false });
+  const digest = await cryptoObj.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(verifier)
+  );
+  const challenge = base64url.stringify(new Uint8Array(digest), { pad: false });
+  return { verifier, challenge };
+};
+
+export const buildMicrosoftAuthCodeUrl = (
+  clientID: string,
+  authority: string,
+  redirectUri: string,
+  scopes: string[],
+  codeChallenge: string
+) => {
+  const base = authority.replace(/\/+$/, "");
+  const params = new URLSearchParams({
+    client_id: clientID,
+    response_type: "code",
+    redirect_uri: redirectUri,
+    response_mode: "query",
+    scope: scopes.join(" "),
+    code_challenge: codeChallenge,
+    code_challenge_method: "S256",
+  });
+  return `${base}/oauth2/v2.0/authorize?${params.toString()}`;
+};
+
+export const walkBreadthFirst = async <T>(
+  roots: string[],
+  concurrency: number,
+  visit: (
+    item: string,
+    depth: number
+  ) => Promise<{ results: T[]; nextItems: string[] }>,
+  maxDepth?: number
+): Promise<T[]> => {
+  const allResults: T[] = [];
+  const queue = new PQueue({ concurrency: Math.max(1, concurrency) });
+  let firstError: unknown = undefined;
+
+  const schedule = (item: string, depth: number) => {
+    queue
+      .add(async () => {
+        if (firstError !== undefined) {
+          return;
+        }
+        const { results, nextItems } = await visit(item, depth);
+        for (const r of results) {
+          allResults.push(r);
+        }
+        if (maxDepth === undefined || depth < maxDepth) {
+          for (const next of nextItems) {
+            schedule(next, depth + 1);
+          }
+        }
+      })
+      .catch((err) => {
+        if (firstError === undefined) {
+          firstError = err;
+          queue.pause();
+          queue.clear();
+        }
+      });
+  };
+
+  for (const root of roots) {
+    schedule(root, 0);
+  }
+
+  await queue.onIdle();
+  if (firstError !== undefined) {
+    throw firstError;
+  }
+  return allResults;
+};
+
 /**
  * https://forum.obsidian.md/t/css-to-show-status-bar-on-mobile-devices/77185
  * @param op
@@ -669,7 +776,7 @@ export const fixEntityListCasesInplace = (entities: { keyRaw: string }[]) => {
  * @returns bytes
  */
 export const roughSizeOfObject = (object: any) => {
-  const objectList: any[] = [];
+  const objectSet = new Set<any>();
   const stack = [object];
   let bytes = 0;
 
@@ -687,10 +794,10 @@ export const roughSizeOfObject = (object: any) => {
         bytes += 8;
         break;
       case "object":
-        if (!objectList.includes(value)) {
-          objectList.push(value);
+        if (value !== null && !objectSet.has(value)) {
+          objectSet.add(value);
           for (const prop in value) {
-            if (value.hasOwnProperty(prop)) {
+            if (Object.prototype.hasOwnProperty.call(value, prop)) {
               stack.push(value[prop]);
             }
           }

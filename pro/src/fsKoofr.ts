@@ -3,7 +3,7 @@ import createClient, { type Middleware } from "openapi-fetch";
 import { base64 } from "rfc4648";
 import type { Entity } from "../../src/baseTypes";
 import { FakeFs } from "../../src/fsAll";
-import { getParentFolder } from "../../src/misc";
+import { createSingleFlight, getParentFolder } from "../../src/misc";
 import {
   COMMAND_CALLBACK_KOOFR,
   KOOFR_CLIENT_ID,
@@ -262,6 +262,7 @@ const getAuthMiddleware = (
   koofrConfig: KoofrConfig,
   saveUpdatedConfigFunc: any
 ) => {
+  const refreshSingleFlight = createSingleFlight<string>();
   const authMiddleware: Middleware = {
     async onRequest({ request }) {
       const getAccessToken = async () => {
@@ -269,25 +270,29 @@ const getAuthMiddleware = (
           throw Error("The user has not manually auth yet.");
         }
 
-        const ts = Date.now();
-        const comp = koofrConfig.accessTokenExpiresAtTimeMs > ts;
-        // console.debug(`koofrConfig.accessTokenExpiresAtTimeMs=${koofrConfig.accessTokenExpiresAtTimeMs},ts=${ts},comp=${comp}`)
-        if (comp) {
+        if (koofrConfig.accessTokenExpiresAtTimeMs > Date.now()) {
           return koofrConfig.accessToken;
         }
 
-        // refresh
-        const k = await sendRefreshTokenReq(
-          koofrConfig.api,
-          koofrConfig.refreshToken
-        );
-        koofrConfig.accessToken = k.access_token;
-        koofrConfig.accessTokenExpiresInMs = k.expires_in * 1000;
-        koofrConfig.accessTokenExpiresAtTimeMs =
-          ts + k.expires_in * 1000 - 60 * 2 * 1000;
-        await saveUpdatedConfigFunc();
-        console.info("Koofr accessToken updated");
-        return koofrConfig.accessToken;
+        return await refreshSingleFlight(async () => {
+          const ts = Date.now();
+          if (koofrConfig.accessTokenExpiresAtTimeMs > ts) {
+            return koofrConfig.accessToken;
+          }
+
+          // refresh
+          const k = await sendRefreshTokenReq(
+            koofrConfig.api,
+            koofrConfig.refreshToken
+          );
+          koofrConfig.accessToken = k.access_token;
+          koofrConfig.accessTokenExpiresInMs = k.expires_in * 1000;
+          koofrConfig.accessTokenExpiresAtTimeMs =
+            ts + k.expires_in * 1000 - 60 * 2 * 1000;
+          await saveUpdatedConfigFunc();
+          console.info("Koofr accessToken updated");
+          return koofrConfig.accessToken;
+        });
       };
 
       const access = await getAccessToken();

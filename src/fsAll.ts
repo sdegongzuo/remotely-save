@@ -2,6 +2,16 @@ import isEqual from "lodash/isEqual";
 import { nanoid } from "nanoid";
 import type { Entity } from "./baseTypes";
 
+export interface RmBatchResult {
+  deleted: string[];
+  errors: { key: string; message: string }[];
+}
+
+export interface WriteFileConditionOptions {
+  ifMatch?: string;
+  ifNoneMatch?: string;
+}
+
 export abstract class FakeFs {
   abstract kind: string;
   abstract walk(): Promise<Entity[]>;
@@ -12,11 +22,20 @@ export abstract class FakeFs {
     key: string,
     content: ArrayBuffer,
     mtime: number,
-    ctime: number
+    ctime: number,
+    options?: WriteFileConditionOptions
   ): Promise<Entity>;
   abstract readFile(key: string): Promise<ArrayBuffer>;
   abstract rename(key1: string, key2: string): Promise<void>;
   abstract rm(key: string): Promise<void>;
+  /**
+   * Optional batch deletion API (e.g. S3 native DeleteObjects up to 1,000 keys/request).
+   */
+  rmBatch?(keys: string[]): Promise<RmBatchResult>;
+  /**
+   * Optional previous sync metadata hint (e.g. S3 ETag cache to avoid redundant HeadObject).
+   */
+  setPrevSyncHint?(prevEntities: Entity[]): void;
   abstract checkConnect(callbackFunc?: any): Promise<boolean>;
   async checkConnectCommonOps(callbackFunc?: any) {
     try {

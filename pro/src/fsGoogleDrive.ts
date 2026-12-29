@@ -2,13 +2,13 @@
 // https://developers.google.com/identity/protocols/oauth2/javascript-implicit-flow
 // https://developers.google.com/identity/protocols/oauth2/web-server
 
-import { entries } from "lodash";
-import * as mime from "mime-types";
 import { requestUrl } from "obsidian";
 import PQueue from "p-queue";
 import { DEFAULT_CONTENT_TYPE, type Entity } from "../../src/baseTypes";
 import { FakeFs } from "../../src/fsAll";
+import { lookupContentType } from "../../src/mimeTypes";
 import {
+  createSingleFlight,
   getFolderLevels,
   splitFileSizeToChunkRanges,
   unixTimeToStr,
@@ -248,6 +248,8 @@ export class FakeFsGoogleDrive extends FakeFs {
     }
   }
 
+  refreshSingleFlight = createSingleFlight<string>();
+
   async _getAccessToken() {
     if (
       this.googleDriveConfig.accessToken === "" ||
@@ -256,19 +258,25 @@ export class FakeFsGoogleDrive extends FakeFs {
       throw Error("The user has not manually auth yet.");
     }
 
-    const ts = Date.now();
-    if (this.googleDriveConfig.accessTokenExpiresAtTimeMs > ts) {
+    if (this.googleDriveConfig.accessTokenExpiresAtTimeMs > Date.now()) {
       return this.googleDriveConfig.accessToken;
     }
-    // refresh
-    const k = await sendRefreshTokenReq(this.googleDriveConfig.refreshToken);
-    this.googleDriveConfig.accessToken = k.access_token;
-    this.googleDriveConfig.accessTokenExpiresInMs = k.expires_in * 1000;
-    this.googleDriveConfig.accessTokenExpiresAtTimeMs =
-      ts + k.expires_in * 1000 - 60 * 2 * 1000;
-    await this.saveUpdatedConfigFunc();
-    console.info("Google Drive accessToken updated");
-    return this.googleDriveConfig.accessToken;
+
+    return await this.refreshSingleFlight(async () => {
+      const ts = Date.now();
+      if (this.googleDriveConfig.accessTokenExpiresAtTimeMs > ts) {
+        return this.googleDriveConfig.accessToken;
+      }
+      // refresh
+      const k = await sendRefreshTokenReq(this.googleDriveConfig.refreshToken);
+      this.googleDriveConfig.accessToken = k.access_token;
+      this.googleDriveConfig.accessTokenExpiresInMs = k.expires_in * 1000;
+      this.googleDriveConfig.accessTokenExpiresAtTimeMs =
+        ts + k.expires_in * 1000 - 60 * 2 * 1000;
+      await this.saveUpdatedConfigFunc();
+      console.info("Google Drive accessToken updated");
+      return this.googleDriveConfig.accessToken;
+    });
   }
 
   /**
@@ -498,9 +506,7 @@ export class FakeFsGoogleDrive extends FakeFs {
 
     await this._init();
 
-    const contentType =
-      mime.contentType(mime.lookup(key) || DEFAULT_CONTENT_TYPE) ||
-      DEFAULT_CONTENT_TYPE;
+    const contentType = lookupContentType(key, DEFAULT_CONTENT_TYPE);
 
     let parentID: string | undefined = undefined;
     let parentFolderPath: string | undefined = undefined;
